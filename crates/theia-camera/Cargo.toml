@@ -1,0 +1,15 @@
+[package]
+name = "theia-camera"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "Typed camera metadata and initial focal estimates for Theia"
+repository = "https://github.com/ryancinsight/theia"
+
+[dependencies]
+aequitas = { version = "0.14.2", default-features = false }
+consus-raster = { version = "0.6.3", git = "https://github.com/ryancinsight/consus.git", rev = "097498418654d24cf32787e6db11fd7b60f8855c" }
+
+[lints]
+workspace = true
