@@ -9,7 +9,7 @@ repository = "https://github.com/ryancinsight/theia"
 
 [dependencies]
 aequitas = { version = "0.14.2", default-features = false }
-consus-raster = { version = "0.6.3", git = "https://github.com/ryancinsight/consus.git", rev = "097498418654d24cf32787e6db11fd7b60f8855c" }
+consus-raster = "0.6.3"
 
 [lints]
 workspace = true

@@ -19,6 +19,16 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --release
+      - name: Verify the registry camera provider
+        run: |
+          python3 - <<'PYTHON'
+          import tomllib
+          from pathlib import Path
+          packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+          raster, = (p for p in packages if p["name"] == "consus-raster")
+          assert raster["source"].startswith("registry+"), raster
+          print(raster)
+          PYTHON
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo doc --workspace --no-deps
         env:
