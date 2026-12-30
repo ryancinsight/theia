@@ -4,7 +4,9 @@
 #![deny(missing_docs)]
 
 pub use aequitas::systems::si::{quantities::Length, units::Millimeter};
-pub use consus_raster::exif::{OpticalView, parse_optics};
+pub use consus_raster::exif::{OpticalView, Orientation, parse_optics};
+pub use consus_raster::jpeg::{decode_camera, decode_camera_base};
+pub use consus_raster::{DecodeError, DecodeLimits, DecodedImage, PixelFormat};
 
 /// Independent optical inputs. A sensor width applies to the active crop's
 /// long axis and must be supplied by the caller for the matching lens.

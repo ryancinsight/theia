@@ -9,7 +9,7 @@ repository = "https://github.com/ryancinsight/theia"
 
 [dependencies]
 aequitas = { version = "0.14.2", default-features = false }
-consus-raster = "0.6.3"
+consus-raster = "0.8.1"
 
 [lints]
 workspace = true
