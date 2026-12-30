@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/theia-camera"]
+members = ["crates/theia-camera", "crates/theia-features"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

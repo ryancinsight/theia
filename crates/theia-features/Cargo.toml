@@ -1,0 +1,16 @@
+[package]
+name = "theia-features"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "Metric feature tracking with Tyche and Horae"
+repository = "https://github.com/ryancinsight/theia"
+publish = false
+
+[dependencies]
+horae-time = { version = "0.10.2", default-features = false }
+tyche-core = { version = "0.8.2", default-features = false, features = ["aequitas"] }
+
+[lints]
+workspace = true
