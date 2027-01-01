@@ -93,7 +93,7 @@ jobs:
       - name: Run GPU MVS tests on DX12 WARP via hephaestus-wgpu/dx12
         env:
           WGPU_BACKEND: dx12
-        run: cargo test -p theia-mvs --features gpu-dx12,shader-validation --release
+        run: cargo test -p theia-mvs --features gpu-dx12,shader-validation --release -- --test-threads=1 --nocapture
 
   test-macos-metal:
     name: GPU MVS Metal (macos-latest)
