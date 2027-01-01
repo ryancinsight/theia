@@ -1298,3 +1298,190 @@ fn tier2_bal_block_sparse_csr_257_to_1723_cameras() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires middlebury_2005_moebius, middlebury_2005_dolls, middlebury_2006_bowling1 in tier2 cache"]
+fn tier2_middlebury_2005_2006_sgm_hq() {
+    for (label, rel, num_disp, max_epe, max_bad2) in [
+        (
+            "Moebius",
+            "middlebury_2005_moebius/Moebius",
+            80usize,
+            1.5,
+            10.0,
+        ),
+        ("Dolls", "middlebury_2005_dolls/Dolls", 80usize, 1.2, 8.0),
+        (
+            "Bowling1",
+            "middlebury_2006_bowling1/Bowling1",
+            80usize,
+            2.5,
+            18.0,
+        ),
+    ] {
+        let dir = tier2_dir().join(rel);
+        let l = decode_png_gray(&dir.join("view1.png"));
+        let r = decode_png_gray(&dir.join("view5.png"));
+        let gt = decode_png_gray(&dir.join("disp1.png"));
+        let t0 = Instant::now();
+        let pred = stereo_sgm(
+            &l,
+            &r,
+            SgmConfig {
+                num_disp,
+                ..SgmConfig::high_quality()
+            },
+        );
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut errs = Vec::new();
+        let (mut bad1, mut bad2, mut gt_valid) = (0usize, 0usize, 0usize);
+        for (i, &g_u8) in gt.as_raw().iter().enumerate() {
+            if g_u8 == 0 {
+                continue;
+            }
+            gt_valid += 1;
+            let p = pred[i];
+            if !p.is_finite() {
+                continue;
+            }
+            let e = (p - f32::from(g_u8) / 3.0).abs();
+            errs.push(e);
+            if e > 1.0 {
+                bad1 += 1;
+            }
+            if e > 2.0 {
+                bad2 += 1;
+            }
+        }
+        let epe = errs.iter().sum::<f32>() / errs.len() as f32;
+        let cov = errs.len() as f64 / gt_valid as f64 * 100.0;
+        let bad1_pct = bad1 as f64 / errs.len() as f64 * 100.0;
+        let bad2_pct = bad2 as f64 / errs.len() as f64 * 100.0;
+        println!(
+            "[tier2 Middlebury {label} {}x{} d={num_disp} HQ] cov={cov:.1}% EPE={epe:.3} px bad-1={bad1_pct:.2}% bad-2={bad2_pct:.2}% elapsed={dt_ms:.1} ms",
+            l.width(),
+            l.height()
+        );
+        assert!(
+            cov > 55.0 && epe < max_epe && bad2_pct < max_bad2,
+            "{label} regression: cov={cov:.1}% epe={epe:.3} bad2={bad2_pct:.2}%"
+        );
+    }
+}
+
+fn rec709_lum(c: [u8; 3]) -> f64 {
+    0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2])
+}
+
+fn sample_dolls_materials(path: &Path) -> (Vec<[u8; 3]>, Vec<[u8; 3]>) {
+    let bytes = fs::read(path).expect("read Dolls view1.png");
+    let rgba = png::decode_rgba(&bytes, PNG_LIMITS).expect("consus-raster PNG decode");
+    let (bw, bh) = rgba.dimensions();
+    let (mut dark_samples, mut lit_samples) = (Vec::new(), Vec::new());
+    let raw = rgba.pixels();
+    for y in (0..bh).step_by(8) {
+        for x in (0..bw).step_by(8) {
+            let off = ((y * bw + x) * 4) as usize;
+            let c = [raw[off], raw[off + 1], raw[off + 2]];
+            let yl = rec709_lum(c);
+            if (6.0..=30.0).contains(&yl) && dark_samples.len() < 32 {
+                dark_samples.push(c);
+            } else if yl >= 180.0 && lit_samples.len() < 64 {
+                lit_samples.push(c);
+            }
+        }
+    }
+    (dark_samples, lit_samples)
+}
+
+#[test]
+#[ignore = "requires middlebury_2005_dolls in tier2 cache"]
+fn tier2_dolls_multimaterial_dark_albedo_noise() {
+    use theia::core::RgbImage;
+    use theia::mvs::{ColorView, VertexColorConfig, color_mesh_vertices_with_config};
+
+    let (dark_samples, lit_samples) =
+        sample_dolls_materials(&tier2_dir().join("middlebury_2005_dolls/Dolls/view1.png"));
+    assert!(
+        dark_samples.len() >= 16 && lit_samples.len() >= 32,
+        "insufficient real Dolls dark/lit material samples: dark={} lit={}",
+        dark_samples.len(),
+        lit_samples.len()
+    );
+    let n_lit = lit_samples.len();
+    let n_dark = dark_samples.len();
+    let img_w = (n_lit + 2 * n_dark) as u32;
+    let cam = Pinhole::try_new(100.0, 100.0, f64::from(img_w) * 0.5, 4.0).unwrap();
+    let pose = CameraPose::new(CameraPose::identity().r, Vector3::new(0.0, 0.0, 100.0));
+    let offsets: [i16; 4] = [-12, -6, 6, 12];
+    let imgs: Vec<RgbImage> = offsets
+        .iter()
+        .map(|&d| {
+            let mut raw = vec![0u8; (img_w * 8 * 3) as usize];
+            for y in 0..8usize {
+                for (i, &c) in lit_samples.iter().enumerate() {
+                    let off = (y * img_w as usize + i) * 3;
+                    raw[off..off + 3].copy_from_slice(&c);
+                }
+                for (i, &c) in dark_samples.iter().enumerate() {
+                    let dn = d.clamp(-2, 2);
+                    let off = (y * img_w as usize + n_lit + i) * 3;
+                    raw[off..off + 3].copy_from_slice(&[
+                        (i16::from(c[0]) + dn).clamp(0, 255) as u8,
+                        (i16::from(c[1]) + dn).clamp(0, 255) as u8,
+                        (i16::from(c[2]) + dn).clamp(0, 255) as u8,
+                    ]);
+                    let off_c = (y * img_w as usize + n_lit + n_dark + i) * 3;
+                    raw[off_c..off_c + 3].copy_from_slice(&[
+                        (i16::from(c[0]) + d).clamp(0, 255) as u8,
+                        (i16::from(c[1]) + d).clamp(0, 255) as u8,
+                        (i16::from(c[2]) + d).clamp(0, 255) as u8,
+                    ]);
+                }
+            }
+            RgbImage::from_raw(img_w, 8, raw).unwrap()
+        })
+        .collect();
+    let views: Vec<_> = imgs
+        .iter()
+        .map(|rgb| ColorView {
+            pose,
+            cam: &cam,
+            rgb,
+            depth: None,
+            depth_dims: (0, 0),
+        })
+        .collect();
+    let verts: Vec<[f64; 3]> = (0..img_w)
+        .map(|x| [f64::from(x) - f64::from(img_w) * 0.5, 0.0, 0.0])
+        .collect();
+    let norms = vec![[0.0, 0.0, -1.0]; verts.len()];
+    let out = color_mesh_vertices_with_config(
+        &verts,
+        &norms,
+        &views,
+        VertexColorConfig::shadow_aware(0.1, 4.0),
+    );
+    let orig_dark_mean: f64 =
+        dark_samples.iter().copied().map(rec709_lum).sum::<f64>() / n_dark as f64;
+    let noisy_dark_mean: f64 = out[n_lit..n_lit + n_dark]
+        .iter()
+        .copied()
+        .map(rec709_lum)
+        .sum::<f64>()
+        / n_dark as f64;
+    let cast_dark_mean: f64 = out[n_lit + n_dark..]
+        .iter()
+        .copied()
+        .map(rec709_lum)
+        .sum::<f64>()
+        / n_dark as f64;
+    println!(
+        "[tier2 Dolls multi-material dark-albedo n={n_dark}] orig_Y={orig_dark_mean:.2} noisy(±2DN)_Y={noisy_dark_mean:.2} cast(±12DN)_Y={cast_dark_mean:.2} delta={:.2}",
+        cast_dark_mean - noisy_dark_mean
+    );
+    assert!(
+        cast_dark_mean > noisy_dark_mean + 8.0,
+        "expected cast shadow ({cast_dark_mean:.2}) > noisy dark albedo ({noisy_dark_mean:.2}) + 8.0"
+    );
+}
