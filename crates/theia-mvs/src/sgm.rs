@@ -127,29 +127,29 @@ impl SgmConfig {
 /// for extreme penalty settings (`p1 > 4_000 || p2 > 4_000`).
 #[derive(Clone, Debug, Default)]
 pub struct SgmWorkspace {
-    census_l: Vec<u32>,
-    census_r: Vec<u32>,
-    census_l_u64: Vec<u64>,
-    census_r_u64: Vec<u64>,
-    bt_min_l: Vec<u16>,
-    bt_max_l: Vec<u16>,
-    bt_min_r: Vec<u16>,
-    bt_max_r: Vec<u16>,
-    cost: Vec<u8>,
-    agg_u16: Vec<u16>,
-    prev_u16: [Vec<u16>; 3],
-    cur_u16: [Vec<u16>; 3],
-    prev_min_u16: [Vec<u16>; 3],
-    cur_min_u16: [Vec<u16>; 3],
-    agg_u32: Vec<u32>,
-    prev_u32: Vec<u32>,
-    cur_u32: Vec<u32>,
-    src_u32: Vec<u32>,
-    disp_r: Vec<f32>,
-    log_guide: Vec<u8>,
-    median_buf: Vec<f32>,
-    speckle_labels: Vec<u32>,
-    speckle_queue: Vec<usize>,
+    pub(crate) census_l: Vec<u32>,
+    pub(crate) census_r: Vec<u32>,
+    pub(crate) census_l_u64: Vec<u64>,
+    pub(crate) census_r_u64: Vec<u64>,
+    pub(crate) bt_min_l: Vec<u16>,
+    pub(crate) bt_max_l: Vec<u16>,
+    pub(crate) bt_min_r: Vec<u16>,
+    pub(crate) bt_max_r: Vec<u16>,
+    pub(crate) cost: Vec<u8>,
+    pub(crate) agg_u16: Vec<u16>,
+    pub(crate) prev_u16: [Vec<u16>; 3],
+    pub(crate) cur_u16: [Vec<u16>; 3],
+    pub(crate) prev_min_u16: [Vec<u16>; 3],
+    pub(crate) cur_min_u16: [Vec<u16>; 3],
+    pub(crate) agg_u32: Vec<u32>,
+    pub(crate) prev_u32: Vec<u32>,
+    pub(crate) cur_u32: Vec<u32>,
+    pub(crate) src_u32: Vec<u32>,
+    pub(crate) disp_r: Vec<f32>,
+    pub(crate) log_guide: Vec<u8>,
+    pub(crate) median_buf: Vec<f32>,
+    pub(crate) speckle_labels: Vec<u32>,
+    pub(crate) speckle_queue: Vec<usize>,
 }
 
 fn build_p2_lut_u32(p1: u32, p2: u32, edge_grad_scale: u8) -> [u32; 256] {
@@ -172,7 +172,7 @@ fn build_p2_lut_u16(p1: u32, p2: u32, edge_grad_scale: u8) -> [u16; 256] {
     core::array::from_fn(|i| lut32[i] as u16)
 }
 
-fn ensure_len<T: Copy + Default>(buf: &mut Vec<T>, len: usize) -> bool {
+pub(crate) fn ensure_len<T: Copy + Default>(buf: &mut Vec<T>, len: usize) -> bool {
     if buf.len() < len {
         let extra = len - buf.len();
         if buf.try_reserve_exact(extra).is_err() {
@@ -183,7 +183,7 @@ fn ensure_len<T: Copy + Default>(buf: &mut Vec<T>, len: usize) -> bool {
     true
 }
 
-fn census_5x5_into(img: &GrayImage, out: &mut [u32]) {
+pub(crate) fn census_5x5_into(img: &GrayImage, out: &mut [u32]) {
     let w = img.width() as usize;
     let h = img.height() as usize;
     let raw = img.as_raw();
@@ -801,7 +801,7 @@ fn aggregate_8_paths_u32(
     pass!(-1, -1);
 }
 
-fn census_9x7_into(img: &GrayImage, out: &mut [u64]) {
+pub(crate) fn census_9x7_into(img: &GrayImage, out: &mut [u64]) {
     let w = img.width() as usize;
     let h = img.height() as usize;
     let raw = img.as_raw();
@@ -850,7 +850,7 @@ fn census_9x7_into(img: &GrayImage, out: &mut [u64]) {
     });
 }
 
-fn precompute_bt_bounds_into(img: &GrayImage, min2: &mut [u16], max2: &mut [u16]) {
+pub(crate) fn precompute_bt_bounds_into(img: &GrayImage, min2: &mut [u16], max2: &mut [u16]) {
     let w = img.width() as usize;
     let h = img.height() as usize;
     let raw = img.as_raw();
@@ -895,7 +895,7 @@ fn precompute_bt_bounds_into(img: &GrayImage, min2: &mut [u16], max2: &mut [u16]
     });
 }
 
-fn fill_weber_log_guide(src: &[u8], dst: &mut [u8]) {
+pub(crate) fn fill_weber_log_guide(src: &[u8], dst: &mut [u8]) {
     let scale = 255.0_f64 / (1.0_f64 + 255.0 / 16.0).ln();
     let lut: [u8; 256] = core::array::from_fn(|i| {
         ((1.0_f64 + (i as f64) / 16.0).ln() * scale)
@@ -917,7 +917,7 @@ fn birchfield_tomasi_u8(i_l: u8, min_l: u16, max_l: u16, i_r: u8, min_r: u16, ma
 }
 
 #[inline]
-fn subpixel_offset(cm: f32, c0: f32, cp: f32, equiangular: bool) -> f32 {
+pub(crate) fn subpixel_offset(cm: f32, c0: f32, cp: f32, equiangular: bool) -> f32 {
     if equiangular {
         let dmax = (cm - c0).max(cp - c0);
         if dmax > 1e-6 {
@@ -1037,32 +1037,32 @@ fn wta_subpixel_u32_into(
     });
 }
 
-enum CensusSlice<'a> {
+pub(crate) enum CensusSlice<'a> {
     C5x5(&'a [u32], &'a [u32]),
     C9x7(&'a [u64], &'a [u64]),
 }
 
-struct BtBounds<'a> {
-    min_l: &'a [u16],
-    max_l: &'a [u16],
-    min_r: &'a [u16],
-    max_r: &'a [u16],
+pub(crate) struct BtBounds<'a> {
+    pub(crate) min_l: &'a [u16],
+    pub(crate) max_l: &'a [u16],
+    pub(crate) min_r: &'a [u16],
+    pub(crate) max_r: &'a [u16],
 }
 
-struct CostInputs<'a> {
-    census: CensusSlice<'a>,
-    left_raw: &'a [u8],
-    right_raw: &'a [u8],
-    bt: Option<BtBounds<'a>>,
-    w: usize,
-    nd: usize,
-    min_disp: usize,
-    ad_weight: u8,
+pub(crate) struct CostInputs<'a> {
+    pub(crate) census: CensusSlice<'a>,
+    pub(crate) left_raw: &'a [u8],
+    pub(crate) right_raw: &'a [u8],
+    pub(crate) bt: Option<BtBounds<'a>>,
+    pub(crate) w: usize,
+    pub(crate) nd: usize,
+    pub(crate) min_disp: usize,
+    pub(crate) ad_weight: u8,
 }
 
 impl CostInputs<'_> {
     #[inline]
-    fn fill_cost(&self) -> u8 {
+    pub(crate) fn fill_cost(&self) -> u8 {
         let ad_w = self.ad_weight.min(2);
         let max_c = match self.census {
             CensusSlice::C5x5(..) => 24u8,
@@ -1072,7 +1072,7 @@ impl CostInputs<'_> {
     }
 
     #[inline]
-    fn ad_term(&self, li_idx: usize, ri_idx: usize, ad_w: u8) -> u8 {
+    pub(crate) fn ad_term(&self, li_idx: usize, ri_idx: usize, ad_w: u8) -> u8 {
         if ad_w == 0 {
             return 0;
         }
@@ -1092,7 +1092,7 @@ impl CostInputs<'_> {
     }
 }
 
-fn build_cost_left(inputs: &CostInputs<'_>, cost: &mut [u8]) {
+pub(crate) fn build_cost_left(inputs: &CostInputs<'_>, cost: &mut [u8]) {
     let ad_w = inputs.ad_weight.min(2);
     let fill = inputs.fill_cost();
     let row_stride = inputs.w * inputs.nd;
@@ -1129,7 +1129,7 @@ fn build_cost_left(inputs: &CostInputs<'_>, cost: &mut [u8]) {
     );
 }
 
-fn build_cost_right(inputs: &CostInputs<'_>, cost: &mut [u8]) {
+pub(crate) fn build_cost_right(inputs: &CostInputs<'_>, cost: &mut [u8]) {
     let ad_w = inputs.ad_weight.min(2);
     let fill = inputs.fill_cost();
     let row_stride = inputs.w * inputs.nd;
@@ -1178,7 +1178,7 @@ fn build_median_weight_lut(sigma_i: f32) -> [f32; 256] {
     core::array::from_fn(|diff| ((diff as f32) * inv_s).exp())
 }
 
-fn median_filter_3x3_into(
+pub(crate) fn median_filter_3x3_into(
     src: &[f32],
     guide: &[u8],
     sigma_i: f32,
@@ -1253,7 +1253,7 @@ fn median_filter_3x3_into(
     });
 }
 
-fn filter_speckles(
+pub(crate) fn filter_speckles(
     disp: &mut [f32],
     w: usize,
     h: usize,
@@ -1324,7 +1324,7 @@ fn filter_speckles(
     }
 }
 
-fn solve_sgm_pass(
+pub(crate) fn solve_sgm_pass(
     ws: &mut SgmWorkspace,
     use_u16: bool,
     cfg: SgmConfig,
@@ -1405,7 +1405,7 @@ fn solve_sgm_pass(
     }
 }
 
-fn build_sgm_cost_inputs<'a>(
+pub(crate) fn build_sgm_cost_inputs<'a>(
     ws: &'a SgmWorkspace,
     left_raw: &'a [u8],
     right_raw: &'a [u8],

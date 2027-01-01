@@ -20,7 +20,10 @@ use theia::imgproc::{
     ContrastFitnessConfig, GreyWolfOptimizer, RetinexConfig, auto_enhance_contrast_with, canny,
     clahe, gaussian_blur, resize_area_gray, retinex_msr_gray,
 };
-use theia::mvs::{SgmConfig, stereo_sgm};
+use theia::mvs::{
+    AdaptiveStereoWorkspace, HierarchicalSgmConfig, SgmConfig,
+    stereo_hierarchical_sgm_with_workspace, stereo_sgm,
+};
 use theia::sfm::{BaObservation, BundleAdjuster, DenseCholesky, IterativePcg, SparseLu};
 
 fn make_gray(w: u32, h: u32, seed: u64) -> GrayImage {
@@ -210,6 +213,26 @@ fn bench_mvs(c: &mut Criterion) {
                     num_disp: 16,
                     ..SgmConfig::default()
                 },
+            )
+        });
+    });
+    let mut aws = AdaptiveStereoWorkspace::default();
+    let hcfg = HierarchicalSgmConfig {
+        base: SgmConfig {
+            num_disp: 16,
+            ..SgmConfig::default()
+        },
+        levels: 2,
+        search_radius: 4,
+        ..HierarchicalSgmConfig::default()
+    };
+    c.bench_function("stereo_hierarchical_tsgm_64x48_d16", |b| {
+        b.iter(|| {
+            stereo_hierarchical_sgm_with_workspace(
+                black_box(&left),
+                black_box(&right),
+                hcfg,
+                &mut aws,
             )
         });
     });
