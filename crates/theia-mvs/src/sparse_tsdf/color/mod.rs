@@ -24,7 +24,8 @@ pub struct ColorView<'a, C> {
 
 /// Color mesh vertices in parallel using `moirai`, strictly gating out back-facing cameras
 /// (`view_dir · n_world < min_normal_cos`) and occluded cameras (`|pc.z - depth| > depth_tol`).
-/// Surviving samples are weighted by `cos(theta)` so frontal views dominate grazing views.
+/// Uses nearest-pixel RGB sampling (preserving border half-pixel tie rules), `cos^2(theta)`
+/// frontal weighting, and median-luminance outlier rejection when `>= 3` views observe a vertex.
 #[must_use]
 pub fn color_mesh_vertices_occluded<C: CameraModel<f64> + Sync>(
     vertices: &[[f64; 3]],
@@ -48,13 +49,14 @@ pub fn color_mesh_vertices_occluded<C: CameraModel<f64> + Sync>(
                 None
             }
         });
-        let (mut sr, mut sg, mut sb, mut wsum) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let mut samples = Vec::<([f64; 3], f64, f64)>::new();
         for view in views {
             let Some((uv, cosine)) = view.visible_projection(pw, nw, min_normal_cos, depth_tol)
             else {
                 continue;
             };
             let cos_w = cosine.max(1e-3);
+            let w = cos_w * cos_w;
             let (fw, fh) = view.rgb.dimensions();
             let (px, py) = (uv.x.round(), uv.y.round());
             // Validate the rounded coordinates before narrowing. Out-of-frame
@@ -63,20 +65,45 @@ pub fn color_mesh_vertices_occluded<C: CameraModel<f64> + Sync>(
                 continue;
             }
             if let Some(p) = view.rgb.pixel(px as u32, py as u32) {
-                sr += f64::from(p[0]) * cos_w;
-                sg += f64::from(p[1]) * cos_w;
-                sb += f64::from(p[2]) * cos_w;
-                wsum += cos_w;
+                let rgb = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
+                let lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+                samples.push((rgb, w, lum));
             }
         }
-        if wsum > 0.0 {
-            [
-                (sr / wsum).round().clamp(0.0, 255.0) as u8,
-                (sg / wsum).round().clamp(0.0, 255.0) as u8,
-                (sb / wsum).round().clamp(0.0, 255.0) as u8,
-            ]
-        } else {
-            fallback
+        if samples.is_empty() {
+            return fallback;
         }
+        let med_lum = if samples.len() >= 3 {
+            let mut lums: Vec<f64> = samples.iter().map(|s| s.2).collect();
+            lums.sort_by(f64::total_cmp);
+            Some(lums[lums.len() / 2])
+        } else {
+            None
+        };
+        let (mut sr, mut sg, mut sb, mut wsum) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        for &(rgb, w, lum) in &samples {
+            if let Some(ml) = med_lum
+                && (lum - ml).abs() > 35.0
+            {
+                continue;
+            }
+            sr += rgb[0] * w;
+            sg += rgb[1] * w;
+            sb += rgb[2] * w;
+            wsum += w;
+        }
+        if wsum <= 0.0 {
+            for &(rgb, w, _) in &samples {
+                sr += rgb[0] * w;
+                sg += rgb[1] * w;
+                sb += rgb[2] * w;
+                wsum += w;
+            }
+        }
+        [
+            (sr / wsum).round().clamp(0.0, 255.0) as u8,
+            (sg / wsum).round().clamp(0.0, 255.0) as u8,
+            (sb / wsum).round().clamp(0.0, 255.0) as u8,
+        ]
     })
 }

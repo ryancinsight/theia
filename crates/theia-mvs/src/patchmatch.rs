@@ -29,6 +29,12 @@ pub struct PatchMatchConfig {
     pub min_zncc: f64,
     /// Deterministic PRNG seed (`tyche-core`).
     pub seed: u64,
+    /// COLMAP-style bilateral intensity weight gamma (`w = exp(-|I(p) - I(c)| / gamma)`).
+    /// Values `<= 0.0` disable bilateral weighting (uniform box patch, best for high-contrast
+    /// slanted texture). Use `35.0..=50.0` to sharpen silhouette depth discontinuities.
+    pub bilateral_gamma: f64,
+    /// Minimum reference patch standard deviation required to match a pixel (rejects dark/flat backgrounds).
+    pub min_patch_std: f64,
 }
 
 impl Default for PatchMatchConfig {
@@ -40,8 +46,18 @@ impl Default for PatchMatchConfig {
             iterations: 4,
             min_zncc: 0.4,
             seed: 42,
+            bilateral_gamma: 0.0,
+            min_patch_std: 1e-3,
         }
     }
+}
+
+fn build_bilateral_lut(gamma: f64) -> [f64; 256] {
+    if !gamma.is_finite() || gamma <= 0.0 {
+        return [1.0; 256];
+    }
+    let inv_gamma = -1.0 / gamma;
+    core::array::from_fn(|diff| (diff as f64 * inv_gamma).exp())
 }
 
 /// Output of slanted-plane `PatchMatch` stereo: per-pixel camera Z-depth, unit camera-frame
@@ -128,6 +144,9 @@ struct PatchMatchContext<'a, C: CameraModel<f64>> {
     h: usize,
     rays: Vec<Option<Vector3<f64>>>,
     radius: isize,
+    bilateral_lut: [f64; 256],
+    use_bilateral: bool,
+    min_patch_std: f64,
 }
 
 /// Reference patch center, precomputed statistics, and slanted-plane parameters.
@@ -189,10 +208,14 @@ fn eval_slanted_zncc_single<C: CameraModel<f64>>(
     let h21 = r[(2, 1)] + t.z * n_scaled.y;
     let h22 = r[(2, 2)] + t.z * n_scaled.z;
 
+    let mut sum_w = 0.0_f64;
+    let mut sum_r = 0.0_f64;
+    let mut sum_rr = 0.0_f64;
     let mut sum_s = 0.0_f64;
     let mut sum_ss = 0.0_f64;
     let mut sum_rs = 0.0_f64;
     let mut count = 0_usize;
+    let center_i = ctx.ref_raw[query.cy * ctx.w + query.cx];
 
     for py in (cyi - rad) as usize..=(cyi + rad) as usize {
         let row_off = py * ctx.w;
@@ -208,16 +231,41 @@ fn eval_slanted_zncc_single<C: CameraModel<f64>>(
                 h20 * ray_p.x + h21 * ray_p.y + h22 * ray_p.z,
             );
             let uv_src = ctx.cam.project(p_src)?;
-            let vr = f64::from(ctx.ref_raw[pidx]) - query.mean_r;
             let vs = sample_bilinear_raw(src.raw, src.w, src.h, uv_src.x, uv_src.y)?;
-            sum_s += vs;
-            sum_ss += vs * vs;
-            sum_rs += vr * vs;
+            if ctx.use_bilateral {
+                let ir = ctx.ref_raw[pidx];
+                let wt = ctx.bilateral_lut[usize::from(ir.abs_diff(center_i))];
+                let vr = f64::from(ir) - query.mean_r;
+                sum_w += wt;
+                sum_r += wt * vr;
+                sum_rr += wt * vr * vr;
+                sum_s += wt * vs;
+                sum_ss += wt * vs * vs;
+                sum_rs += wt * vr * vs;
+            } else {
+                let vr = f64::from(ctx.ref_raw[pidx]) - query.mean_r;
+                sum_s += vs;
+                sum_ss += vs * vs;
+                sum_rs += vr * vs;
+            }
             count += 1;
         }
     }
     if count < 4 {
         return None;
+    }
+    if ctx.use_bilateral {
+        if sum_w <= 1e-6 {
+            return None;
+        }
+        let inv_w = 1.0 / sum_w;
+        let mean_r = sum_r * inv_w;
+        let mean_s = sum_s * inv_w;
+        let var_r = (sum_rr * inv_w - mean_r * mean_r).max(0.0);
+        let var_s = (sum_ss * inv_w - mean_s * mean_s).max(0.0);
+        let cov = sum_rs * inv_w - mean_r * mean_s;
+        let denom = (var_r * var_s).sqrt();
+        return (denom > 1e-4).then_some((cov / denom).clamp(-1.0, 1.0));
     }
     let inv_n = 1.0 / count as f64;
     let mean_s = sum_s * inv_n;
@@ -244,7 +292,7 @@ fn eval_slanted_zncc_multiview<C: CameraModel<f64>>(
     }
     let pidx0 = cy * ctx.w + cx;
     let (mean_r, std_r) = ctx.ref_stats[pidx0];
-    if std_r <= 1e-3 {
+    if std_r <= ctx.min_patch_std {
         return None;
     }
     let ray0 = ctx.rays[pidx0]?;
@@ -444,6 +492,11 @@ pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicat
     // Precompute per-pixel reference patch `(mean, std)` once and deactivate flat/textureless
     // patches (e.g., uniform backgrounds) where ZNCC variance is zero.
     let ref_raw = ref_img.as_raw();
+    let min_std = if cfg.min_patch_std.is_finite() && cfg.min_patch_std >= 0.0 {
+        cfg.min_patch_std
+    } else {
+        1e-3
+    };
     let mut ref_stats = core::mem::take(&mut ws.ref_stats);
     ref_stats.clear();
     ref_stats.resize(n_pix, (0.0_f64, 0.0_f64));
@@ -468,7 +521,7 @@ pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicat
             }
             let mean = sr * inv_patch_n;
             let std = (srr * inv_patch_n - mean * mean).max(0.0).sqrt();
-            if std <= 1e-3 {
+            if std <= min_std {
                 active[idx] = false;
             } else {
                 ref_stats[idx] = (mean, std);
@@ -491,6 +544,7 @@ pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicat
         })
         .collect();
 
+    let use_bilateral = cfg.bilateral_gamma.is_finite() && cfg.bilateral_gamma > 0.0;
     let ctx = PatchMatchContext {
         cam,
         ref_raw,
@@ -500,6 +554,9 @@ pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicat
         h,
         rays,
         radius: cfg.patch_radius,
+        bilateral_lut: build_bilateral_lut(cfg.bilateral_gamma),
+        use_bilateral,
+        min_patch_std: min_std,
     };
 
     let depth_span = cfg.max_depth - cfg.min_depth;
@@ -768,6 +825,7 @@ mod tests {
             iterations: 4,
             min_zncc: 0.7,
             seed: 2026,
+            ..PatchMatchConfig::default()
         };
         let res = patchmatch_stereo(
             &cam, &ref_img, &ref_pose, &src_img, &src_pose, &FullFrame, cfg,
@@ -924,6 +982,7 @@ mod tests {
             iterations: 4,
             min_zncc: 0.7,
             seed: 999,
+            ..PatchMatchConfig::default()
         };
         let res = patchmatch_mvs(&cam, &ref_img, &ref_pose, &sources, &FullFrame, cfg);
         let mut errs = Vec::new();
@@ -1008,6 +1067,9 @@ mod tests {
             h,
             rays,
             radius: 3,
+            bilateral_lut: [1.0; 256],
+            use_bilateral: false,
+            min_patch_std: 1e-3,
         };
         let sc = eval_slanted_zncc_multiview(&ctx, 7, 7, 2.0, Vector3::new(0.0, 0.0, -1.0))
             .expect("valid anti-correlated ZNCC");
@@ -1052,6 +1114,9 @@ mod tests {
             h,
             rays,
             radius: 3,
+            bilateral_lut: [1.0; 256],
+            use_bilateral: false,
+            min_patch_std: 1e-3,
         };
         let n = Vector3::new(0.0, 0.995, -0.1).normalize();
         let query = PatchPlaneQuery {
@@ -1065,6 +1130,100 @@ mod tests {
         assert!(
             eval_slanted_zncc_single(&ctx, &ctx.sources[0], &query).is_none(),
             "patch with interior behind-plane ray must be rejected"
+        );
+    }
+
+    #[test]
+    fn patchmatch_bilateral_weighting_preserves_depth_step_sharpness() {
+        let (w, h) = (48_u32, 32_u32);
+        let cam = Pinhole::try_new(90.0, 90.0, 24.0, 16.0).unwrap();
+        let ref_pose = CameraPose::identity();
+        let src_left_pose = CameraPose::new(CameraPose::identity().r, Vector3::new(0.35, 0.0, 0.0));
+        let src_right_pose =
+            CameraPose::new(CameraPose::identity().r, Vector3::new(-0.35, 0.0, 0.0));
+        let fg_tex = |x: f64, y: f64| -> u8 {
+            (205.0 + 35.0 * (x * 16.0).sin() * (y * 14.0).cos())
+                .round()
+                .clamp(160.0, 255.0) as u8
+        };
+        let bg_tex = |x: f64, y: f64| -> u8 {
+            (45.0 + 25.0 * (x * 12.0 + y * 15.0).cos())
+                .round()
+                .clamp(0.0, 90.0) as u8
+        };
+        let render = |pose: &CameraPose| -> GrayImage {
+            let mut raw = vec![0u8; (w * h) as usize];
+            let c_w = pose.center();
+            for y in 0..h {
+                for x in 0..w {
+                    let ray = cam
+                        .unproject(Point2::new(f64::from(x), f64::from(y)))
+                        .unwrap();
+                    let p_bg = c_w + ray * (4.0 / ray.z);
+                    let p_fg = c_w + ray * (2.2 / ray.z);
+                    raw[(y * w + x) as usize] = if p_fg.x > 0.0 {
+                        fg_tex(p_fg.x, p_fg.y)
+                    } else {
+                        bg_tex(p_bg.x, p_bg.y)
+                    };
+                }
+            }
+            GrayImage::from_raw(w, h, raw).unwrap()
+        };
+        let ref_img = render(&ref_pose);
+        let src_left = render(&src_left_pose);
+        let src_right = render(&src_right_pose);
+        let sources = [
+            SourceView {
+                image: &src_left,
+                pose: src_left_pose,
+            },
+            SourceView {
+                image: &src_right,
+                pose: src_right_pose,
+            },
+        ];
+        let base_cfg = PatchMatchConfig {
+            min_depth: 1.5,
+            max_depth: 5.0,
+            patch_radius: 3,
+            iterations: 4,
+            min_zncc: 0.45,
+            seed: 123,
+            bilateral_gamma: 0.0,
+            min_patch_std: 1e-3,
+        };
+        let r_unw = patchmatch_mvs(&cam, &ref_img, &ref_pose, &sources, &FullFrame, base_cfg);
+        let r_bil = patchmatch_mvs(
+            &cam,
+            &ref_img,
+            &ref_pose,
+            &sources,
+            &FullFrame,
+            PatchMatchConfig {
+                bilateral_gamma: 40.0,
+                ..base_cfg
+            },
+        );
+        let err_near_edge = |r: &PatchMatchResult| -> f64 {
+            let (mut s, mut n) = (0.0_f64, 0usize);
+            for y in 8..(h - 8) {
+                for x in 21..27_u32 {
+                    let z = f64::from(r.depth[(y * w + x) as usize]);
+                    let gt = if x >= 24 { 2.2 } else { 4.0 };
+                    if z.is_finite() {
+                        s += (z - gt).abs();
+                        n += 1;
+                    }
+                }
+            }
+            s / n.max(1) as f64
+        };
+        let e_unw = err_near_edge(&r_unw);
+        let e_bil = err_near_edge(&r_bil);
+        assert!(
+            e_bil < 0.20 && e_bil <= e_unw + 0.05,
+            "bilateral edge err ({e_bil:.3}) too high vs unweighted ({e_unw:.3})"
         );
     }
 }

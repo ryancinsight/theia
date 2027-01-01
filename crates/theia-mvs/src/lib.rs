@@ -19,7 +19,9 @@ pub mod texturing;
 pub mod tsdf;
 pub mod zncc;
 
-pub use depth_filter::{DepthFilterConfig, DepthView, filter_depth_maps};
+pub use depth_filter::{
+    DepthFilterConfig, DepthView, filter_depth_maps, prune_isolated_depth_speckles,
+};
 #[cfg(feature = "gpu")]
 pub use gpu::{GpuCameraParams, GpuMvsContext, GpuProjectableCamera, patchmatch_mvs_gpu_or_cpu};
 pub use patchmatch::{

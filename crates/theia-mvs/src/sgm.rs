@@ -16,6 +16,18 @@ pub struct SgmConfig {
     pub p2: u32,
     /// Maximum allowed Left–Right disparity inconsistency in pixels (`None` disables check).
     pub lr_check_max_diff: Option<f32>,
+    /// Weight (`0..=2`) for truncated absolute-difference (`AD`) term combined with 5×5 Census.
+    /// `0` uses pure 5×5 Census (`0..=24`); `> 0` adds `min(|I_L - I_R| / 4, 24) * ad_weight.min(2)`.
+    pub ad_weight: u8,
+    /// Gradient scale for Hirschmüller edge-adaptive `P2` (`0` = fixed `P2`).
+    /// When `> 0`, `P2_eff(p, q) = max(P1, round(P2 / (1 + |I(p) - I(q)| / edge_grad_scale)))`.
+    pub edge_grad_scale: u8,
+    /// Apply a 3×3 valid-neighbor median filter after L–R check (preserves `NAN` occlusions).
+    pub median_filter: bool,
+    /// Minimum connected-component size for speckle removal (`0` disables speckle filtering).
+    pub speckle_window: usize,
+    /// Maximum disparity difference between adjacent pixels within one speckle component.
+    pub speckle_range: f32,
 }
 
 impl Default for SgmConfig {
@@ -26,14 +38,38 @@ impl Default for SgmConfig {
             p1: 4,
             p2: 24,
             lr_check_max_diff: Some(1.5),
+            ad_weight: 0,
+            edge_grad_scale: 0,
+            median_filter: false,
+            speckle_window: 0,
+            speckle_range: 1.5,
+        }
+    }
+}
+
+impl SgmConfig {
+    /// High-quality preset enabling AD-Census, edge-adaptive `P2`, 3×3 median, and speckle filtering.
+    #[must_use]
+    pub const fn high_quality() -> Self {
+        Self {
+            min_disp: 0,
+            num_disp: 32,
+            p1: 8,
+            p2: 48,
+            lr_check_max_diff: Some(1.5),
+            ad_weight: 1,
+            edge_grad_scale: 12,
+            median_filter: true,
+            speckle_window: 48,
+            speckle_range: 1.5,
         }
     }
 }
 
 /// Reusable scratch buffers for [`stereo_sgm_with_workspace`].
 ///
-/// Stores the compact `u8` Census cost volume (`0..=24`) and uses `u16` aggregation whenever
-/// `p1 <= 4_000 && p2 <= 4_000` (guaranteeing overflow-free intermediate sums `<= 32_192 <= u16::MAX`,
+/// Stores the compact `u8` matching cost volume (`<= 72`) and uses `u16` aggregation whenever
+/// `p1 <= 4_000 && p2 <= 4_000` (guaranteeing overflow-free intermediate sums `<= 32_576 <= u16::MAX`,
 /// halving peak RAM vs `u32` aggregation, and doubling SIMD lane width), falling back to `u32` only
 /// for extreme penalty settings (`p1 > 4_000 || p2 > 4_000`).
 #[derive(Clone, Debug, Default)]
@@ -51,6 +87,29 @@ pub struct SgmWorkspace {
     cur_u32: Vec<u32>,
     src_u32: Vec<u32>,
     disp_r: Vec<f32>,
+    median_buf: Vec<f32>,
+    speckle_labels: Vec<u32>,
+    speckle_queue: Vec<usize>,
+}
+
+fn build_p2_lut_u32(p1: u32, p2: u32, edge_grad_scale: u8) -> [u32; 256] {
+    if edge_grad_scale == 0 {
+        return [p2; 256];
+    }
+    let scale = f64::from(edge_grad_scale);
+    let p2_f = f64::from(p2);
+    let mut lut = [p2; 256];
+    for (diff, slot) in lut.iter_mut().enumerate() {
+        let denom = 1.0 + (diff as f64) / scale;
+        let v = (p2_f / denom).round().clamp(0.0, p2_f) as u32;
+        *slot = v.max(p1);
+    }
+    lut
+}
+
+fn build_p2_lut_u16(p1: u32, p2: u32, edge_grad_scale: u8) -> [u16; 256] {
+    let lut32 = build_p2_lut_u32(p1, p2, edge_grad_scale);
+    core::array::from_fn(|i| lut32[i] as u16)
 }
 
 fn ensure_len<T: Copy + Default>(buf: &mut Vec<T>, len: usize) -> bool {
@@ -165,18 +224,33 @@ fn sgm_step_u16(
 }
 
 #[derive(Clone, Copy)]
-struct SgmParams<T> {
+struct SgmParams<'a, T> {
     w: usize,
     h: usize,
     nd: usize,
     p1: T,
     p2: T,
+    ref_raw: &'a [u8],
+    p2_lut: &'a [T; 256],
+    adaptive_p2: bool,
+}
+
+impl<T: Copy> SgmParams<'_, T> {
+    #[inline]
+    fn p2_at(&self, cur_idx: usize, prev_idx: usize) -> T {
+        if self.adaptive_p2 {
+            self.p2_lut[usize::from(self.ref_raw[cur_idx].abs_diff(self.ref_raw[prev_idx]))]
+        } else {
+            self.p2
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Prev3Paths<'a> {
     slices: [&'a [u16]; 3],
     mins: [u16; 3],
+    p2s: [u16; 3],
 }
 
 struct SgmPathBuffersU16<'a> {
@@ -200,18 +274,18 @@ struct SgmPathBuffersU32<'a> {
 fn sgm_step_3paths_u16(
     c_slice: &[u8],
     prev: Prev3Paths<'_>,
-    penalties: (u16, u16),
+    p1: u16,
     cur: [&mut [u16]; 3],
     agg_dst: &mut [u16],
 ) -> [u16; 3] {
     let [prev0, prev1, prev2] = prev.slices;
     let [pmin0, pmin1, pmin2] = prev.mins;
+    let [p2_0, p2_1, p2_2] = prev.p2s;
     let [cur0, cur1, cur2] = cur;
-    let (p1, p2) = penalties;
     let nd = c_slice.len();
-    let co0 = pmin0 + p2;
-    let co1 = pmin1 + p2;
-    let co2 = pmin2 + p2;
+    let co0 = pmin0 + p2_0;
+    let co1 = pmin1 + p2_1;
+    let co2 = pmin2 + p2_2;
     if nd == 1 {
         let c = u16::from(c_slice[0]);
         let v0 = c + (prev0[0].min(co0) - pmin0);
@@ -332,22 +406,29 @@ fn step_3_paths_boundary_col_u16(
     c_sl: &[u8],
     a_sl: &mut [u16],
     bufs: &mut SgmPathBuffersU16<'_>,
+    y: usize,
+    py: usize,
     x: usize,
-    params: SgmParams<u16>,
+    params: SgmParams<'_, u16>,
 ) {
-    let SgmParams { w, nd, p1, p2, .. } = params;
+    let w = params.w;
+    let nd = params.nd;
+    let p1 = params.p1;
     let x_off = x * nd;
+    let cur_px = y * w + x;
+    let prev_row_px = py * w;
     let [cur0, cur1, cur2] = bufs.cur;
     let [prev0, prev1, prev2] = bufs.prev;
 
     // Path 0 (vertical)
     let pmin0 = bufs.prev_min[0][x];
+    let p2_0 = params.p2_at(cur_px, prev_row_px + x);
     bufs.cur_min[0][x] = sgm_step_u16(
         c_sl,
         &prev0[x_off..x_off + nd],
         pmin0,
         p1,
-        pmin0 + p2,
+        pmin0 + p2_0,
         &mut cur0[x_off..x_off + nd],
         a_sl,
     );
@@ -356,12 +437,13 @@ fn step_3_paths_boundary_col_u16(
     bufs.cur_min[1][x] = if x > 0 {
         let p_off = (x - 1) * nd;
         let pmin1 = bufs.prev_min[1][x - 1];
+        let p2_1 = params.p2_at(cur_px, prev_row_px + (x - 1));
         sgm_step_u16(
             c_sl,
             &prev1[p_off..p_off + nd],
             pmin1,
             p1,
-            pmin1 + p2,
+            pmin1 + p2_1,
             &mut cur1[x_off..x_off + nd],
             a_sl,
         )
@@ -373,12 +455,13 @@ fn step_3_paths_boundary_col_u16(
     bufs.cur_min[2][x] = if x + 1 < w {
         let p_off = (x + 1) * nd;
         let pmin2 = bufs.prev_min[2][x + 1];
+        let p2_2 = params.p2_at(cur_px, prev_row_px + (x + 1));
         sgm_step_u16(
             c_sl,
             &prev2[p_off..p_off + nd],
             pmin2,
             p1,
-            pmin2 + p2,
+            pmin2 + p2_2,
             &mut cur2[x_off..x_off + nd],
             a_sl,
         )
@@ -392,9 +475,13 @@ fn aggregate_horizontal_row_u16(
     agg_row: &mut [u16],
     prev: &mut [u16],
     cur: &mut [u16],
-    params: SgmParams<u16>,
+    y: usize,
+    params: SgmParams<'_, u16>,
 ) {
-    let SgmParams { w, nd, p1, p2, .. } = params;
+    let w = params.w;
+    let nd = params.nd;
+    let p1 = params.p1;
+    let row_px = y * w;
     agg_row.fill(0);
     // Left -> Right (+1, 0)
     let mut pmin = u16::MAX;
@@ -408,7 +495,7 @@ fn aggregate_horizontal_row_u16(
     }
     for x in 1..w {
         let off = x * nd;
-        let c_other = pmin + p2;
+        let c_other = pmin + params.p2_at(row_px + x, row_px + x - 1);
         pmin = sgm_step_u16(
             &cost_row[off..off + nd],
             prev,
@@ -433,7 +520,7 @@ fn aggregate_horizontal_row_u16(
     }
     for x in (0..w - 1).rev() {
         let off = x * nd;
-        let c_other = pmin + p2;
+        let c_other = pmin + params.p2_at(row_px + x, row_px + x + 1);
         pmin = sgm_step_u16(
             &cost_row[off..off + nd],
             prev,
@@ -447,8 +534,9 @@ fn aggregate_horizontal_row_u16(
     }
 }
 
-fn aggregate_horizontal_u16(cost: &[u8], agg: &mut [u16], params: SgmParams<u16>) {
-    let SgmParams { w, nd, .. } = params;
+fn aggregate_horizontal_u16(cost: &[u8], agg: &mut [u16], params: SgmParams<'_, u16>) {
+    let w = params.w;
+    let nd = params.nd;
     let row_stride = w * nd;
     moirai::for_each_chunk_mut_enumerated_with::<moirai::Parallel, _, _>(
         agg,
@@ -463,12 +551,13 @@ fn aggregate_horizontal_u16(cost: &[u8], agg: &mut [u16], params: SgmParams<u16>
                     agg_row,
                     &mut prev[..nd],
                     &mut cur[..nd],
+                    y,
                     params,
                 );
             } else {
                 let mut prev = vec![0u16; nd];
                 let mut cur = vec![0u16; nd];
-                aggregate_horizontal_row_u16(cost_row, agg_row, &mut prev, &mut cur, params);
+                aggregate_horizontal_row_u16(cost_row, agg_row, &mut prev, &mut cur, y, params);
             }
         },
     );
@@ -481,9 +570,12 @@ fn aggregate_3_paths_u16<const DY: isize>(
     cost: &[u8],
     agg: &mut [u16],
     bufs: &mut SgmPathBuffersU16<'_>,
-    params: SgmParams<u16>,
+    params: SgmParams<'_, u16>,
 ) {
-    let SgmParams { w, h, nd, p1, p2 } = params;
+    let w = params.w;
+    let h = params.h;
+    let nd = params.nd;
+    let p1 = params.p1;
     let row_stride = w * nd;
     for yi in 0..h {
         let y = if DY > 0 { yi } else { h - 1 - yi };
@@ -497,6 +589,9 @@ fn aggregate_3_paths_u16<const DY: isize>(
                 nd,
             );
         } else {
+            let py = if DY > 0 { y - 1 } else { y + 1 };
+            let cur_row_px = y * w;
+            let prev_row_px = py * w;
             for x in 0..w {
                 let x_off = x * nd;
                 let base = row_base + x_off;
@@ -504,6 +599,12 @@ fn aggregate_3_paths_u16<const DY: isize>(
                 let a_sl = &mut agg[base..base + nd];
 
                 if x > 0 && x + 1 < w {
+                    let cur_px = cur_row_px + x;
+                    let p2s = [
+                        params.p2_at(cur_px, prev_row_px + x),
+                        params.p2_at(cur_px, prev_row_px + x - 1),
+                        params.p2_at(cur_px, prev_row_px + x + 1),
+                    ];
                     let [cur0, cur1, cur2] = bufs.cur;
                     let [prev0, prev1, prev2] = bufs.prev;
                     let mins = sgm_step_3paths_u16(
@@ -519,8 +620,9 @@ fn aggregate_3_paths_u16<const DY: isize>(
                                 bufs.prev_min[1][x - 1],
                                 bufs.prev_min[2][x + 1],
                             ],
+                            p2s,
                         },
-                        (p1, p2),
+                        p1,
                         [
                             &mut cur0[x_off..x_off + nd],
                             &mut cur1[x_off..x_off + nd],
@@ -532,7 +634,7 @@ fn aggregate_3_paths_u16<const DY: isize>(
                     bufs.cur_min[1][x] = mins[1];
                     bufs.cur_min[2][x] = mins[2];
                 } else {
-                    step_3_paths_boundary_col_u16(c_sl, a_sl, bufs, x, params);
+                    step_3_paths_boundary_col_u16(c_sl, a_sl, bufs, y, py, x, params);
                 }
             }
         }
@@ -545,7 +647,7 @@ fn aggregate_8_paths_u16(
     cost: &[u8],
     agg: &mut [u16],
     bufs: &mut SgmPathBuffersU16<'_>,
-    params: SgmParams<u16>,
+    params: SgmParams<'_, u16>,
 ) {
     // Horizontal paths (+1,0) & (-1,0) run in parallel across rows and initialize `agg`.
     aggregate_horizontal_u16(cost, agg, params);
@@ -558,9 +660,12 @@ fn aggregate_path_u32<const DX: isize, const DY: isize>(
     cost: &[u8],
     agg: &mut [u32],
     bufs: &mut SgmPathBuffersU32<'_>,
-    params: SgmParams<u32>,
+    params: SgmParams<'_, u32>,
 ) {
-    let SgmParams { w, h, nd, p1, p2 } = params;
+    let w = params.w;
+    let h = params.h;
+    let nd = params.nd;
+    let p1 = params.p1;
     for yi in 0..h {
         let y = if DY >= 0 { yi } else { h - 1 - yi };
         for xi in 0..w {
@@ -590,7 +695,8 @@ fn aggregate_path_u32<const DX: isize, const DY: isize>(
                     pmin = pv;
                 }
             }
-            let c_other = pmin.saturating_add(p2);
+            let p2_eff = params.p2_at(y * w + x, py as usize * w + px as usize);
+            let c_other = pmin.saturating_add(p2_eff);
             for d in 0..nd {
                 let c0 = prev_slice[d];
                 let c_m = if d > 0 {
@@ -617,7 +723,7 @@ fn aggregate_8_paths_u32(
     cost: &[u8],
     agg: &mut [u32],
     bufs: &mut SgmPathBuffersU32<'_>,
-    params: SgmParams<u32>,
+    params: SgmParams<'_, u32>,
 ) {
     agg.fill(0);
     macro_rules! pass {
@@ -693,50 +799,245 @@ fn wta_subpixel_u32_into(agg: &[u32], w: usize, nd: usize, min_disp: usize, out:
     });
 }
 
-fn build_cost_left(cl: &[u32], cr: &[u32], cost: &mut [u8], w: usize, nd: usize, min_disp: usize) {
-    let row_stride = w * nd;
+struct CostInputs<'a> {
+    cl: &'a [u32],
+    cr: &'a [u32],
+    left_raw: &'a [u8],
+    right_raw: &'a [u8],
+    w: usize,
+    nd: usize,
+    min_disp: usize,
+    ad_weight: u8,
+}
+
+fn build_cost_left(inputs: &CostInputs<'_>, cost: &mut [u8]) {
+    let ad_w = inputs.ad_weight.min(2);
+    let fill = 24u8.saturating_add(24u8.saturating_mul(ad_w));
+    let row_stride = inputs.w * inputs.nd;
     moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
         cost,
         row_stride,
         |y, cost_row| {
-            cost_row.fill(24);
-            let row = y * w;
-            for x in min_disp..w {
-                let lv = cl[row + x];
-                let base = x * nd;
-                let d_end = nd.min(x - min_disp + 1);
+            cost_row.fill(fill);
+            let row = y * inputs.w;
+            for x in inputs.min_disp..inputs.w {
+                let lv = inputs.cl[row + x];
+                let li = inputs.left_raw[row + x];
+                let base = x * inputs.nd;
+                let d_end = inputs.nd.min(x - inputs.min_disp + 1);
                 for d in 0..d_end {
-                    let rv = cr[row + (x - (min_disp + d))];
-                    cost_row[base + d] = (lv ^ rv).count_ones() as u8;
+                    let rx = row + (x - (inputs.min_disp + d));
+                    let census = (lv ^ inputs.cr[rx]).count_ones() as u8;
+                    let ad = if ad_w > 0 {
+                        (li.abs_diff(inputs.right_raw[rx]) / 4).min(24) * ad_w
+                    } else {
+                        0
+                    };
+                    cost_row[base + d] = census + ad;
                 }
             }
         },
     );
 }
 
-fn build_cost_right(cl: &[u32], cr: &[u32], cost: &mut [u8], w: usize, nd: usize, min_disp: usize) {
-    let row_stride = w * nd;
+fn build_cost_right(inputs: &CostInputs<'_>, cost: &mut [u8]) {
+    let ad_w = inputs.ad_weight.min(2);
+    let fill = 24u8.saturating_add(24u8.saturating_mul(ad_w));
+    let row_stride = inputs.w * inputs.nd;
     moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
         cost,
         row_stride,
         |y, cost_row| {
-            cost_row.fill(24);
-            let row = y * w;
-            for x in 0..w {
-                if let Some(lx_min) = x.checked_add(min_disp)
-                    && lx_min < w
+            cost_row.fill(fill);
+            let row = y * inputs.w;
+            for x in 0..inputs.w {
+                if let Some(lx_min) = x.checked_add(inputs.min_disp)
+                    && lx_min < inputs.w
                 {
-                    let rv = cr[row + x];
-                    let base = x * nd;
-                    let d_end = nd.min(w - lx_min);
+                    let rv = inputs.cr[row + x];
+                    let ri = inputs.right_raw[row + x];
+                    let base = x * inputs.nd;
+                    let d_end = inputs.nd.min(inputs.w - lx_min);
                     for d in 0..d_end {
-                        let lv = cl[row + lx_min + d];
-                        cost_row[base + d] = (lv ^ rv).count_ones() as u8;
+                        let lx = row + lx_min + d;
+                        let census = (inputs.cl[lx] ^ rv).count_ones() as u8;
+                        let ad = if ad_w > 0 {
+                            (inputs.left_raw[lx].abs_diff(ri) / 4).min(24) * ad_w
+                        } else {
+                            0
+                        };
+                        cost_row[base + d] = census + ad;
                     }
                 }
             }
         },
     );
+}
+
+fn median_filter_3x3_into(src: &[f32], dst: &mut [f32], w: usize, h: usize) {
+    let wi = w as isize;
+    let hi = h as isize;
+    moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(dst, w, |y, out_row| {
+        let row = y * w;
+        for (x, slot) in out_row.iter_mut().enumerate().take(w) {
+            let center = src[row + x];
+            if !center.is_finite() {
+                *slot = f32::NAN;
+                continue;
+            }
+            let mut vals = [0.0_f32; 9];
+            let mut len = 0usize;
+            for dy in -1_isize..=1 {
+                let ny = y as isize + dy;
+                if ny < 0 || ny >= hi {
+                    continue;
+                }
+                let nr = ny as usize * w;
+                for dx in -1_isize..=1 {
+                    let nx = x as isize + dx;
+                    if nx < 0 || nx >= wi {
+                        continue;
+                    }
+                    let v = src[nr + nx as usize];
+                    if v.is_finite() {
+                        let mut pos = len;
+                        while pos > 0 && vals[pos - 1] > v {
+                            vals[pos] = vals[pos - 1];
+                            pos -= 1;
+                        }
+                        vals[pos] = v;
+                        len += 1;
+                    }
+                }
+            }
+            *slot = if len >= 3 { vals[len / 2] } else { center };
+        }
+    });
+}
+
+fn filter_speckles(
+    disp: &mut [f32],
+    w: usize,
+    h: usize,
+    min_size: usize,
+    max_diff: f32,
+    labels: &mut Vec<u32>,
+    queue: &mut Vec<usize>,
+) {
+    let n = w * h;
+    if min_size <= 1 || !max_diff.is_finite() || max_diff < 0.0 || n == 0 {
+        return;
+    }
+    if !ensure_len(labels, n) {
+        return;
+    }
+    labels[..n].fill(0);
+    let mut next_label = 1u32;
+    for start in 0..n {
+        if labels[start] != 0 || !disp[start].is_finite() {
+            continue;
+        }
+        let lbl = next_label;
+        next_label = next_label.saturating_add(1);
+        labels[start] = lbl;
+        queue.clear();
+        queue.push(start);
+        let mut head = 0usize;
+        while head < queue.len() {
+            let cur = queue[head];
+            head += 1;
+            let dc = disp[cur];
+            let x = cur % w;
+            let y = cur / w;
+            if x > 0 {
+                let nb = cur - 1;
+                if labels[nb] == 0 && disp[nb].is_finite() && (disp[nb] - dc).abs() <= max_diff {
+                    labels[nb] = lbl;
+                    queue.push(nb);
+                }
+            }
+            if x + 1 < w {
+                let nb = cur + 1;
+                if labels[nb] == 0 && disp[nb].is_finite() && (disp[nb] - dc).abs() <= max_diff {
+                    labels[nb] = lbl;
+                    queue.push(nb);
+                }
+            }
+            if y > 0 {
+                let nb = cur - w;
+                if labels[nb] == 0 && disp[nb].is_finite() && (disp[nb] - dc).abs() <= max_diff {
+                    labels[nb] = lbl;
+                    queue.push(nb);
+                }
+            }
+            if y + 1 < h {
+                let nb = cur + w;
+                if labels[nb] == 0 && disp[nb].is_finite() && (disp[nb] - dc).abs() <= max_diff {
+                    labels[nb] = lbl;
+                    queue.push(nb);
+                }
+            }
+        }
+        if queue.len() < min_size {
+            for &idx in queue.iter() {
+                disp[idx] = f32::NAN;
+            }
+        }
+    }
+}
+
+fn solve_sgm_pass(
+    ws: &mut SgmWorkspace,
+    use_u16: bool,
+    cfg: SgmConfig,
+    w: usize,
+    h: usize,
+    ref_raw: &[u8],
+    out: &mut [f32],
+) {
+    let nd = cfg.num_disp;
+    let vol = w * h * nd;
+    let adaptive_p2 = cfg.edge_grad_scale > 0;
+    if use_u16 {
+        let lut16 = build_p2_lut_u16(cfg.p1, cfg.p2, cfg.edge_grad_scale);
+        let mut bufs = SgmPathBuffersU16 {
+            prev: &mut ws.prev_u16,
+            cur: &mut ws.cur_u16,
+            prev_min: &mut ws.prev_min_u16,
+            cur_min: &mut ws.cur_min_u16,
+        };
+        let params = SgmParams {
+            w,
+            h,
+            nd,
+            p1: cfg.p1 as u16,
+            p2: cfg.p2 as u16,
+            ref_raw,
+            p2_lut: &lut16,
+            adaptive_p2,
+        };
+        aggregate_8_paths_u16(&ws.cost[..vol], &mut ws.agg_u16[..vol], &mut bufs, params);
+        wta_subpixel_u16_into(&ws.agg_u16[..vol], w, nd, cfg.min_disp, out);
+    } else {
+        let lut32 = build_p2_lut_u32(cfg.p1, cfg.p2, cfg.edge_grad_scale);
+        let mut bufs = SgmPathBuffersU32 {
+            prev: &mut ws.prev_u32,
+            cur: &mut ws.cur_u32,
+            src: &mut ws.src_u32[..nd],
+        };
+        let params = SgmParams {
+            w,
+            h,
+            nd,
+            p1: cfg.p1,
+            p2: cfg.p2,
+            ref_raw,
+            p2_lut: &lut32,
+            adaptive_p2,
+        };
+        aggregate_8_paths_u32(&ws.cost[..vol], &mut ws.agg_u32[..vol], &mut bufs, params);
+        wta_subpixel_u32_into(&ws.agg_u32[..vol], w, nd, cfg.min_disp, out);
+    }
 }
 
 /// Compute subpixel rectified left-to-right disparity map via 8-path Census SGM using `ws`
@@ -803,83 +1104,47 @@ pub fn stereo_sgm_with_workspace(
 
     census_5x5_into(left, &mut ws.census_l[..px_count]);
     census_5x5_into(right, &mut ws.census_r[..px_count]);
-    let cl = &ws.census_l[..px_count];
-    let cr = &ws.census_r[..px_count];
-    build_cost_left(cl, cr, &mut ws.cost[..vol], w, nd, cfg.min_disp);
+    let inputs = CostInputs {
+        cl: &ws.census_l[..px_count],
+        cr: &ws.census_r[..px_count],
+        left_raw: left.as_raw(),
+        right_raw: right.as_raw(),
+        w,
+        nd,
+        min_disp: cfg.min_disp,
+        ad_weight: cfg.ad_weight,
+    };
+    build_cost_left(&inputs, &mut ws.cost[..vol]);
 
     let mut disp_l = vec![f32::NAN; px_count];
-    if use_u16 {
-        let mut bufs = SgmPathBuffersU16 {
-            prev: &mut ws.prev_u16,
-            cur: &mut ws.cur_u16,
-            prev_min: &mut ws.prev_min_u16,
-            cur_min: &mut ws.cur_min_u16,
-        };
-        let params = SgmParams {
-            w,
-            h,
-            nd,
-            p1: cfg.p1 as u16,
-            p2: cfg.p2 as u16,
-        };
-        aggregate_8_paths_u16(&ws.cost[..vol], &mut ws.agg_u16[..vol], &mut bufs, params);
-        wta_subpixel_u16_into(&ws.agg_u16[..vol], w, nd, cfg.min_disp, &mut disp_l);
-    } else {
-        let mut bufs = SgmPathBuffersU32 {
-            prev: &mut ws.prev_u32,
-            cur: &mut ws.cur_u32,
-            src: &mut ws.src_u32[..nd],
-        };
-        let params = SgmParams {
-            w,
-            h,
-            nd,
-            p1: cfg.p1,
-            p2: cfg.p2,
-        };
-        aggregate_8_paths_u32(&ws.cost[..vol], &mut ws.agg_u32[..vol], &mut bufs, params);
-        wta_subpixel_u32_into(&ws.agg_u32[..vol], w, nd, cfg.min_disp, &mut disp_l);
-    }
+    solve_sgm_pass(ws, use_u16, cfg, w, h, left.as_raw(), &mut disp_l);
 
     if let Some(max_diff) = cfg.lr_check_max_diff {
         if !max_diff.is_finite() || max_diff < 0.0 || !ensure_len(&mut ws.disp_r, px_count) {
             disp_l.fill(f32::NAN);
             return disp_l;
         }
-        build_cost_right(cl, cr, &mut ws.cost[..vol], w, nd, cfg.min_disp);
-        let disp_r = &mut ws.disp_r[..px_count];
-        if use_u16 {
-            let mut bufs = SgmPathBuffersU16 {
-                prev: &mut ws.prev_u16,
-                cur: &mut ws.cur_u16,
-                prev_min: &mut ws.prev_min_u16,
-                cur_min: &mut ws.cur_min_u16,
-            };
-            let params = SgmParams {
-                w,
-                h,
-                nd,
-                p1: cfg.p1 as u16,
-                p2: cfg.p2 as u16,
-            };
-            aggregate_8_paths_u16(&ws.cost[..vol], &mut ws.agg_u16[..vol], &mut bufs, params);
-            wta_subpixel_u16_into(&ws.agg_u16[..vol], w, nd, cfg.min_disp, disp_r);
-        } else {
-            let mut bufs = SgmPathBuffersU32 {
-                prev: &mut ws.prev_u32,
-                cur: &mut ws.cur_u32,
-                src: &mut ws.src_u32[..nd],
-            };
-            let params = SgmParams {
-                w,
-                h,
-                nd,
-                p1: cfg.p1,
-                p2: cfg.p2,
-            };
-            aggregate_8_paths_u32(&ws.cost[..vol], &mut ws.agg_u32[..vol], &mut bufs, params);
-            wta_subpixel_u32_into(&ws.agg_u32[..vol], w, nd, cfg.min_disp, disp_r);
-        }
+        let inputs_r = CostInputs {
+            cl: &ws.census_l[..px_count],
+            cr: &ws.census_r[..px_count],
+            left_raw: left.as_raw(),
+            right_raw: right.as_raw(),
+            w,
+            nd,
+            min_disp: cfg.min_disp,
+            ad_weight: cfg.ad_weight,
+        };
+        build_cost_right(&inputs_r, &mut ws.cost[..vol]);
+        let mut disp_r = core::mem::take(&mut ws.disp_r);
+        solve_sgm_pass(
+            ws,
+            use_u16,
+            cfg,
+            w,
+            h,
+            right.as_raw(),
+            &mut disp_r[..px_count],
+        );
         for y in 0..h {
             let row = y * w;
             for x in 0..w {
@@ -903,6 +1168,23 @@ pub fn stereo_sgm_with_workspace(
                 }
             }
         }
+        ws.disp_r = disp_r;
+    }
+
+    if cfg.median_filter && ensure_len(&mut ws.median_buf, px_count) {
+        median_filter_3x3_into(&disp_l, &mut ws.median_buf[..px_count], w, h);
+        disp_l.copy_from_slice(&ws.median_buf[..px_count]);
+    }
+    if cfg.speckle_window > 1 {
+        filter_speckles(
+            &mut disp_l,
+            w,
+            h,
+            cfg.speckle_window,
+            cfg.speckle_range,
+            &mut ws.speckle_labels,
+            &mut ws.speckle_queue,
+        );
     }
     disp_l
 }
@@ -1063,6 +1345,100 @@ mod tests {
         )
     }
 
+    fn assert_u16_u32_agg_parity(
+        li: &GrayImage,
+        ri: &GrayImage,
+        cl: &[u32],
+        cr: &[u32],
+        case: (usize, u32, u32, u8, u8),
+    ) {
+        let (nd, p1, p2, ad_w, grad_scale) = case;
+        let (wu, hu) = (li.width() as usize, li.height() as usize);
+        let vol = wu * hu * nd;
+        let mut cost = vec![0u8; vol];
+        let inputs = CostInputs {
+            cl,
+            cr,
+            left_raw: li.as_raw(),
+            right_raw: ri.as_raw(),
+            w: wu,
+            nd,
+            min_disp: 0,
+            ad_weight: ad_w,
+        };
+        build_cost_left(&inputs, &mut cost);
+
+        let lut16 = build_p2_lut_u16(p1, p2, grad_scale);
+        let lut32 = build_p2_lut_u32(p1, p2, grad_scale);
+        let mut agg16 = vec![0u16; vol];
+        let mut prev16 = [
+            vec![0u16; wu * nd],
+            vec![0u16; wu * nd],
+            vec![0u16; wu * nd],
+        ];
+        let mut cur16 = [
+            vec![0u16; wu * nd],
+            vec![0u16; wu * nd],
+            vec![0u16; wu * nd],
+        ];
+        let mut pmin16 = [vec![0u16; wu], vec![0u16; wu], vec![0u16; wu]];
+        let mut cmin16 = [vec![0u16; wu], vec![0u16; wu], vec![0u16; wu]];
+        let mut bufs16 = SgmPathBuffersU16 {
+            prev: &mut prev16,
+            cur: &mut cur16,
+            prev_min: &mut pmin16,
+            cur_min: &mut cmin16,
+        };
+        aggregate_8_paths_u16(
+            &cost,
+            &mut agg16,
+            &mut bufs16,
+            SgmParams {
+                w: wu,
+                h: hu,
+                nd,
+                p1: p1 as u16,
+                p2: p2 as u16,
+                ref_raw: li.as_raw(),
+                p2_lut: &lut16,
+                adaptive_p2: grad_scale > 0,
+            },
+        );
+
+        let mut agg32 = vec![0u32; vol];
+        let mut prev32 = vec![0u32; wu * nd];
+        let mut cur32 = vec![0u32; wu * nd];
+        let mut src32 = vec![0u32; nd];
+        let mut bufs32 = SgmPathBuffersU32 {
+            prev: &mut prev32,
+            cur: &mut cur32,
+            src: &mut src32,
+        };
+        aggregate_8_paths_u32(
+            &cost,
+            &mut agg32,
+            &mut bufs32,
+            SgmParams {
+                w: wu,
+                h: hu,
+                nd,
+                p1,
+                p2,
+                ref_raw: li.as_raw(),
+                p2_lut: &lut32,
+                adaptive_p2: grad_scale > 0,
+            },
+        );
+
+        for (i, (&a16, &a32)) in agg16.iter().zip(agg32.iter()).enumerate() {
+            assert_eq!(
+                u32::from(a16),
+                a32,
+                "u16 vs u32 mismatch at idx={i} (nd={nd}, p1={p1}, p2={p2}, ad={ad_w}, g={grad_scale})"
+            );
+        }
+    }
+
     #[test]
     fn sgm_u16_fused_matches_u32_reference_bitwise() {
         let (w, h) = (31u32, 23u32);
@@ -1072,81 +1448,127 @@ mod tests {
         let mut cr = vec![0u32; wu * hu];
         census_5x5_into(&li, &mut cl);
         census_5x5_into(&ri, &mut cr);
-
-        // Direct bitwise parity between fused u16 aggregation and u32 reference across
-        // standard and max-threshold (4000, 4000) penalties and nd in {1, 2, 17}.
-        for (nd, p1, p2) in [
-            (1usize, 4u32, 24u32),
-            (2, 4, 24),
-            (17, 4, 24),
-            (9, 4_000, 4_000),
+        for case in [
+            (1usize, 4u32, 24u32, 0u8, 0u8),
+            (2, 4, 24, 0, 0),
+            (17, 4, 24, 0, 0),
+            (9, 4_000, 4_000, 0, 0),
+            (17, 8, 48, 1, 12),
+            (11, 8, 48, 2, 10),
         ] {
-            let vol = wu * hu * nd;
-            let mut cost = vec![0u8; vol];
-            build_cost_left(&cl, &cr, &mut cost, wu, nd, 0);
+            assert_u16_u32_agg_parity(&li, &ri, &cl, &cr, case);
+        }
+    }
 
-            let mut agg16 = vec![0u16; vol];
-            let mut prev16 = [
-                vec![0u16; wu * nd],
-                vec![0u16; wu * nd],
-                vec![0u16; wu * nd],
-            ];
-            let mut cur16 = [
-                vec![0u16; wu * nd],
-                vec![0u16; wu * nd],
-                vec![0u16; wu * nd],
-            ];
-            let mut pmin16 = [vec![0u16; wu], vec![0u16; wu], vec![0u16; wu]];
-            let mut cmin16 = [vec![0u16; wu], vec![0u16; wu], vec![0u16; wu]];
-            let mut bufs16 = SgmPathBuffersU16 {
-                prev: &mut prev16,
-                cur: &mut cur16,
-                prev_min: &mut pmin16,
-                cur_min: &mut cmin16,
-            };
-            aggregate_8_paths_u16(
-                &cost,
-                &mut agg16,
-                &mut bufs16,
-                SgmParams {
-                    w: wu,
-                    h: hu,
-                    nd,
-                    p1: p1 as u16,
-                    p2: p2 as u16,
-                },
-            );
+    #[test]
+    fn sgm_high_quality_removes_speckles_and_matches_on_reuse() {
+        let (w, h) = (64usize, 48usize);
+        let mut disp = vec![8.0_f32; w * h];
+        // Inject an isolated 3-pixel speckle island and a single-pixel spike.
+        disp[10 * w + 10] = 24.0;
+        disp[10 * w + 11] = 24.0;
+        disp[11 * w + 10] = 24.0;
+        disp[20 * w + 30] = 30.0;
+        let mut labels = Vec::new();
+        let mut queue = Vec::new();
+        filter_speckles(&mut disp, w, h, 16, 1.5, &mut labels, &mut queue);
+        assert!(disp[10 * w + 10].is_nan());
+        assert!(disp[20 * w + 30].is_nan());
+        assert!((disp[5 * w + 5] - 8.0).abs() < 1e-6);
 
-            let mut agg32 = vec![0u32; vol];
-            let mut prev32 = vec![0u32; wu * nd];
-            let mut cur32 = vec![0u32; wu * nd];
-            let mut src32 = vec![0u32; nd];
-            let mut bufs32 = SgmPathBuffersU32 {
-                prev: &mut prev32,
-                cur: &mut cur32,
-                src: &mut src32,
-            };
-            aggregate_8_paths_u32(
-                &cost,
-                &mut agg32,
-                &mut bufs32,
-                SgmParams {
-                    w: wu,
-                    h: hu,
-                    nd,
-                    p1,
-                    p2,
-                },
-            );
+        let (li, ri) = make_sgm_parity_pair(48, 36);
+        let cfg = SgmConfig {
+            num_disp: 12,
+            ..SgmConfig::high_quality()
+        };
+        let mut ws = SgmWorkspace::default();
+        let first = stereo_sgm_with_workspace(&li, &ri, cfg, &mut ws);
+        let second = stereo_sgm_with_workspace(&li, &ri, cfg, &mut ws);
+        assert_eq!(
+            first.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+            second.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+        );
+    }
 
-            for (i, (&a16, &a32)) in agg16.iter().zip(agg32.iter()).enumerate() {
-                assert_eq!(
-                    u32::from(a16),
-                    a32,
-                    "u16 vs u32 mismatch at idx={i} (nd={nd}, p1={p1}, p2={p2})"
-                );
+    #[test]
+    fn sgm_high_quality_sharpens_step_disparity_boundary() {
+        let (w, h) = (80u32, 48u32);
+        let tex_fg = |x: i32, y: i32| -> u8 {
+            (180.0 + 50.0 * (f64::from(x) * 0.65).sin() * (f64::from(y) * 0.55).cos())
+                .round()
+                .clamp(120.0, 255.0) as u8
+        };
+        let tex_bg = |x: i32, y: i32| -> u8 {
+            (60.0 + 35.0 * (f64::from(x) * 0.43 + f64::from(y) * 0.37).cos())
+                .round()
+                .clamp(0.0, 110.0) as u8
+        };
+        let mut l = vec![0u8; (w * h) as usize];
+        let mut r = vec![0u8; (w * h) as usize];
+        let mut gt = vec![f32::NAN; (w * h) as usize];
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let idx = (y as u32 * w + x as u32) as usize;
+                let (val_l, d_gt) = if (34..62).contains(&x) && (10..38).contains(&y) {
+                    (tex_fg(x, y), 10.0_f32)
+                } else {
+                    (tex_bg(x, y), 2.0_f32)
+                };
+                l[idx] = val_l;
+                gt[idx] = d_gt;
+                // Render right image by forward-splatting background then foreground (occlusion-correct).
+                let rx_bg = x - 2;
+                if rx_bg >= 0 && rx_bg < w as i32 {
+                    r[(y as u32 * w + rx_bg as u32) as usize] = tex_bg(x, y);
+                }
             }
         }
+        for y in 10..38_i32 {
+            for x in 34..62_i32 {
+                let rx_fg = x - 10;
+                if rx_fg >= 0 && rx_fg < w as i32 {
+                    r[(y as u32 * w + rx_fg as u32) as usize] = tex_fg(x, y);
+                }
+            }
+        }
+        let li = GrayImage::from_raw(w, h, l).unwrap();
+        let ri = GrayImage::from_raw(w, h, r).unwrap();
+        let d_base = stereo_sgm(
+            &li,
+            &ri,
+            SgmConfig {
+                num_disp: 18,
+                ..SgmConfig::default()
+            },
+        );
+        let d_hq = stereo_sgm(
+            &li,
+            &ri,
+            SgmConfig {
+                num_disp: 18,
+                ..SgmConfig::high_quality()
+            },
+        );
+        let epe = |d: &[f32]| -> (f64, usize) {
+            let (mut s, mut n) = (0.0_f64, 0usize);
+            for y in 12..36_usize {
+                for x in 20..72_usize {
+                    let i = y * w as usize + x;
+                    if d[i].is_finite() {
+                        s += f64::from((d[i] - gt[i]).abs());
+                        n += 1;
+                    }
+                }
+            }
+            (s / n.max(1) as f64, n)
+        };
+        let (epe_base, n_base) = epe(&d_base);
+        let (epe_hq, n_hq) = epe(&d_hq);
+        assert!(n_hq > 200 && n_base > 200);
+        assert!(
+            epe_hq <= epe_base + 0.05,
+            "expected high_quality EPE ({epe_hq:.3}) <= base ({epe_base:.3})"
+        );
     }
 
     #[test]

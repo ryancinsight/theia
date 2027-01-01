@@ -187,3 +187,23 @@ fn sparse_tsdf_has_no_degenerate_triangles_and_consistent_outward_normals() {
         );
     }
 }
+
+#[test]
+fn color_mesh_vertices_rejects_single_dark_outlier_view() {
+    let cam = Pinhole::try_new(100.0, 100.0, 16.0, 16.0).unwrap();
+    let bright = RgbImage::from_pixel(32, 32, &[200, 190, 180]).unwrap();
+    let dark = RgbImage::from_pixel(32, 32, &[10, 10, 10]).unwrap();
+    let pose = CameraPose::new(CameraPose::identity().r, Vector3::new(0.0, 0.0, 40.0));
+    let mk = |rgb| ColorView {
+        pose,
+        cam: &cam,
+        rgb,
+        depth: None,
+        depth_dims: (0, 0),
+    };
+    let verts = [[0.0, 0.0, 0.0]];
+    let norms = [[0.0, 0.0, -1.0]];
+    let views = [mk(&bright), mk(&bright), mk(&bright), mk(&dark)];
+    let colors = color_mesh_vertices_occluded(&verts, &norms, &views, 0.1, 4.0);
+    assert_eq!(colors[0], [200, 190, 180]);
+}

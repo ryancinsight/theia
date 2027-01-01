@@ -790,7 +790,7 @@ pub fn run_incremental_sfm<C: CameraModel<f64>, S: SchurSolver + Copy>(
         }
     }
 
-    // Final global bundle adjustment + outlier re-triangulation pass.
+    // Final global bundle adjustment + strict outlier/parallax re-triangulation polish pass.
     let (mut final_scene, tmap) =
         pack_sparse_scene_filtered(&cam, &poses, &points, tracks, tri_reproj);
     if let Some(rms) = run_scene_ba(&mut cam, &mut final_scene, &fixed_views, solver, &cfg) {
@@ -798,8 +798,18 @@ pub fn run_incremental_sfm<C: CameraModel<f64>, S: SchurSolver + Copy>(
         for (pi, &ti) in tmap.iter().enumerate() {
             points[ti] = Some(final_scene.points[pi]);
         }
-        triangulate_and_update_tracks(&cam, tracks, &poses, &mut points, tri_reproj, tri_min_angle);
-        let (repacked, _) = pack_sparse_scene_filtered(&cam, &poses, &points, tracks, tri_reproj);
+        let strict_reproj = cfg.reproj_threshold_px;
+        let strict_min_angle = cfg.min_parallax_deg;
+        triangulate_and_update_tracks(
+            &cam,
+            tracks,
+            &poses,
+            &mut points,
+            strict_reproj,
+            strict_min_angle,
+        );
+        let (repacked, _) =
+            pack_sparse_scene_filtered(&cam, &poses, &points, tracks, strict_reproj);
         final_scene = repacked;
         last_rms =
             run_scene_ba(&mut cam, &mut final_scene, &fixed_views, solver, &cfg).unwrap_or(rms);
@@ -1026,6 +1036,74 @@ mod tests {
         assert!(
             has_min_parallax(&poses, pw, 5.0_f64.to_radians().cos(), &mut dirs),
             "parallax provided by views 16..20 must not be truncated at 16"
+        );
+    }
+
+    #[test]
+    fn post_ba_strict_pruning_removes_low_parallax_sky_point() {
+        let cam = Pinhole::try_new(900.0, 900.0, 320.0, 240.0).unwrap();
+        let poses = [
+            CameraPose::identity(),
+            CameraPose::new(
+                so3_exp(Vector3::new(0.0, -0.08, 0.0)),
+                Vector3::new(0.8, 0.0, 0.05),
+            ),
+            CameraPose::new(
+                so3_exp(Vector3::new(0.0, 0.08, 0.0)),
+                Vector3::new(-0.8, 0.0, 0.05),
+            ),
+            CameraPose::new(
+                so3_exp(Vector3::new(0.05, 0.02, 0.0)),
+                Vector3::new(0.1, -0.5, 0.1),
+            ),
+        ];
+        let mut tracks = Vec::new();
+        // Well-conditioned foreground 3-D grid (~20+ deg parallax).
+        for ix in -2_i32..=2 {
+            for iy in -2_i32..=2 {
+                let z = 4.0 + 0.4 * f64::from((ix * 3 + iy * 5).rem_euclid(4));
+                let pw = Vector3::new(f64::from(ix) * 0.45, f64::from(iy) * 0.4, z);
+                let obs: Vec<_> = poses
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(vi, p)| {
+                        let uv = cam.project(p.transform_point(pw))?;
+                        Some((vi, [uv.x, uv.y]))
+                    })
+                    .collect();
+                if obs.len() >= 3 {
+                    tracks.push(obs);
+                }
+            }
+        }
+        let fg_count = tracks.len();
+        // Distant "sky" track at z = 500 m (< 0.2 deg parallax across 1.6 m baseline).
+        let sky_pw = Vector3::new(5.0, -2.0, 500.0);
+        let sky_track: Vec<_> = poses
+            .iter()
+            .enumerate()
+            .filter_map(|(vi, p)| {
+                let uv = cam.project(p.transform_point(sky_pw))?;
+                Some((vi, [uv.x, uv.y]))
+            })
+            .collect();
+        assert_eq!(sky_track.len(), poses.len());
+        tracks.push(sky_track);
+
+        let anchors: Vec<Option<CameraPose>> = poses.iter().copied().map(Some).collect();
+        let cfg = IncrementalSfmConfig {
+            reproj_threshold_px: 2.0,
+            min_parallax_deg: 2.0,
+            optimize_intrinsics: false,
+            max_ba_iters: 15,
+            ..IncrementalSfmConfig::default()
+        };
+        let (_scene, rep) =
+            run_incremental_sfm(cam, &tracks, poses.len(), &anchors, DenseCholesky, cfg).unwrap();
+        assert_eq!(
+            rep.num_points, fg_count,
+            "expected distant low-parallax sky point to be pruned while preserving all {fg_count} foreground points, got {}",
+            rep.num_points
         );
     }
 }

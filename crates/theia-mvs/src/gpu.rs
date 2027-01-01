@@ -150,6 +150,8 @@ struct PatchMatchUniforms {
     dims_cfg: [u32; 4],
     phase_seed: [u32; 4],
     depth_cfg: [f32; 4],
+    /// `[inv_bilateral_gamma, min_patch_std, 0.0, 0.0]`
+    bilateral_cfg: [f32; 4],
 }
 
 #[repr(C)]
@@ -258,6 +260,7 @@ struct PatchMatchUniforms {
     dims_cfg: vec4<u32>,
     phase_seed: vec4<u32>,
     depth_cfg: vec4<f32>,
+    bilateral_cfg: vec4<f32>,
 };
 
 @group(0) @binding(0) var<storage, read> ref_img: array<u32>;
@@ -329,6 +332,19 @@ fn eval_zncc_single(
     let sh = sv.dims_off.y;
     let soff = sv.dims_off.z;
 
+    let inv_gamma = params.bilateral_cfg.x;
+    let use_bilat = inv_gamma > 0.0;
+    let center_i = read_u8_ref(u32(cy) * params.dims_cfg.x + u32(cx));
+
+    // Exact 3x3 plane-induced homography H = R_rel + (t_rel * n^T) / d_plane (matches CPU patchmatch.rs).
+    let inv_d = 1.0 / d_plane;
+    let ns = normal * inv_d;
+    let t = vec3<f32>(sv.rel_r_row0_tx.w, sv.rel_r_row1_ty.w, sv.rel_r_row2_tz.w);
+    let h0 = sv.rel_r_row0_tx.xyz + ns * t.x;
+    let h1 = sv.rel_r_row1_ty.xyz + ns * t.y;
+    let h2 = sv.rel_r_row2_tz.xyz + ns * t.z;
+
+    var sum_w = 0.0;
     var sum_r = 0.0;
     var sum_s = 0.0;
     var sum_rr = 0.0;
@@ -359,16 +375,7 @@ fn eval_zncc_single(
             if (denom >= -1e-5) {
                 return vec2<f32>(0.0, 0.0);
             }
-            let zp = d_plane / denom;
-            if (!(zp > 1e-5)) {
-                return vec2<f32>(0.0, 0.0);
-            }
-            let rot_ray = vec3<f32>(
-                dot(sv.rel_r_row0_tx.xyz, ray_p),
-                dot(sv.rel_r_row1_ty.xyz, ray_p),
-                dot(sv.rel_r_row2_tz.xyz, ray_p)
-            );
-            let p_src = rot_ray * zp + vec3<f32>(sv.rel_r_row0_tx.w, sv.rel_r_row1_ty.w, sv.rel_r_row2_tz.w);
+            let p_src = vec3<f32>(dot(h0, ray_p), dot(h1, ray_p), dot(h2, ray_p));
             let uv = project_cam(params.cam, p_src);
             if (uv.z < 0.5) {
                 return vec2<f32>(0.0, 0.0);
@@ -385,23 +392,32 @@ fn eval_zncc_single(
             }
             let vr = vr_raw - vr0;
             let vs = vs_raw - vs0;
-            sum_r = sum_r + vr;
-            sum_s = sum_s + vs;
-            sum_rr = sum_rr + vr * vr;
-            sum_ss = sum_ss + vs * vs;
-            sum_rs = sum_rs + vr * vs;
+            var wt = 1.0;
+            if (use_bilat) {
+                wt = exp(-abs(vr_raw - center_i) * inv_gamma);
+            }
+            sum_w = sum_w + wt;
+            sum_r = sum_r + wt * vr;
+            sum_s = sum_s + wt * vs;
+            sum_rr = sum_rr + wt * vr * vr;
+            sum_ss = sum_ss + wt * vs * vs;
+            sum_rs = sum_rs + wt * vr * vs;
             count = count + 1u;
         }
     }
-    if (count < 4u) {
+    if (count < 4u || sum_w <= 1e-6) {
         return vec2<f32>(0.0, 0.0);
     }
-    let inv_n = 1.0 / f32(count);
-    let mean_r = sum_r * inv_n;
-    let mean_s = sum_s * inv_n;
-    let var_r = max(sum_rr * inv_n - mean_r * mean_r, 0.0);
-    let var_s = max(sum_ss * inv_n - mean_s * mean_s, 0.0);
-    let cov = sum_rs * inv_n - mean_r * mean_s;
+    let inv_w = 1.0 / sum_w;
+    let mean_r = sum_r * inv_w;
+    let mean_s = sum_s * inv_w;
+    let var_r = max(sum_rr * inv_w - mean_r * mean_r, 0.0);
+    let var_s = max(sum_ss * inv_w - mean_s * mean_s, 0.0);
+    let min_std = params.bilateral_cfg.y;
+    if (var_r <= min_std * min_std) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let cov = sum_rs * inv_w - mean_r * mean_s;
     let denom = sqrt(var_r * var_s);
     if (denom <= 1e-4) {
         return vec2<f32>(0.0, 0.0);
@@ -1418,6 +1434,16 @@ impl GpuMvsContext {
 
         let seed_lo = (cfg.seed & 0xFFFF_FFFF) as u32;
         let seed_hi = (cfg.seed >> 32) as u32;
+        let inv_gamma = if cfg.bilateral_gamma.is_finite() && cfg.bilateral_gamma > 0.0 {
+            (1.0 / cfg.bilateral_gamma) as f32
+        } else {
+            0.0_f32
+        };
+        let min_std = if cfg.min_patch_std.is_finite() && cfg.min_patch_std >= 0.0 {
+            cfg.min_patch_std as f32
+        } else {
+            1e-3_f32
+        };
         let base_uniform = PatchMatchUniforms {
             cam: cam.to_gpu_params(),
             dims_cfg: [
@@ -1433,6 +1459,7 @@ impl GpuMvsContext {
                 cfg.min_zncc as f32,
                 0.0,
             ],
+            bilateral_cfg: [inv_gamma, min_std, 0.0, 0.0],
         };
         let total_steps = 1usize
             .checked_add(cfg.iterations.saturating_mul(2))
@@ -1942,6 +1969,7 @@ mod tests {
             iterations: 4,
             min_zncc: 0.7,
             seed: 77,
+            ..PatchMatchConfig::default()
         };
         let gpu_res = ctx
             .patchmatch_mvs(&cam, &imgs[0], &poses[0], &sources, &FullFrame, cfg)
@@ -2024,6 +2052,7 @@ mod tests {
             iterations: 4,
             min_zncc: 0.65,
             seed: 19,
+            ..PatchMatchConfig::default()
         };
         let kb_gpu = ctx
             .patchmatch_mvs(&kb, &imgs_kb[0], &poses[0], &srcs_kb, &FullFrame, cfg)
@@ -2220,6 +2249,7 @@ mod tests {
             iterations: 2,
             min_zncc: 0.6,
             seed: 5,
+            ..PatchMatchConfig::default()
         };
         let r16 = ctx
             .patchmatch_mvs(&cam, &imgs[0], &poses[0], &all_srcs[..16], &FullFrame, cfg)
@@ -2533,6 +2563,7 @@ mod tests {
             iterations: 4,
             min_zncc: 0.6,
             seed: 42,
+            ..PatchMatchConfig::default()
         };
         // Warmup GPU once.
         let _ = ctx

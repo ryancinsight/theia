@@ -140,7 +140,6 @@ impl SparseTsdfVolume {
 
     /// Integrate a calibrated camera Z-depth map by allocating only `8×8×8` blocks intersecting
     /// each valid pixel's truncated band `[d - trunc, d + trunc]`, then updating touched blocks.
-    #[allow(clippy::too_many_lines)]
     pub fn integrate<C: CameraModel<f64>>(
         &mut self,
         cam: &C,
@@ -149,18 +148,22 @@ impl SparseTsdfVolume {
         width: u32,
         height: u32,
     ) {
-        let w = width as usize;
-        let h = height as usize;
-        if w == 0 || h == 0 || depth.len() < w.saturating_mul(h) {
-            return;
-        }
+        self.integrate_with_normals(cam, pose, depth, None, width, height);
+    }
+
+    fn mark_touched_blocks<C: CameraModel<f64>>(
+        &mut self,
+        cam: &C,
+        pose: &CameraPose,
+        depth: &[f32],
+        w: usize,
+        h: usize,
+    ) -> Vec<bool> {
         let inv_r = pose.r.transpose();
         let cam_center = pose.center();
         let block_span_vox = BLOCK_SIDE as i32;
         let trunc = self.cfg.truncation;
         let inv_v = self.inv_voxel;
-
-        // 1. Allocate blocks intersecting the surface truncation band (bounded by max_blocks).
         let mut touched = vec![false; self.blocks.len()];
         for y in 0..h {
             let yf = y as f64;
@@ -179,18 +182,14 @@ impl SparseTsdfVolume {
                 let d_f = f64::from(d_obs);
                 let dir_w = inv_r * (ray * (1.0 / ray.z));
                 let step = trunc * 0.5;
-                let t_start = (d_f - trunc).max(0.0);
+                let mut t = (d_f - trunc).max(0.0);
                 let t_end = d_f + trunc;
-                let mut t = t_start;
                 while t <= t_end + 1e-9 {
                     let pw = cam_center + dir_w * t;
-                    let bx = (pw.x * inv_v).floor() as i32;
-                    let by = (pw.y * inv_v).floor() as i32;
-                    let bz = (pw.z * inv_v).floor() as i32;
                     let bc = [
-                        bx.div_euclid(block_span_vox),
-                        by.div_euclid(block_span_vox),
-                        bz.div_euclid(block_span_vox),
+                        ((pw.x * inv_v).floor() as i32).div_euclid(block_span_vox),
+                        ((pw.y * inv_v).floor() as i32).div_euclid(block_span_vox),
+                        ((pw.z * inv_v).floor() as i32).div_euclid(block_span_vox),
                     ];
                     if let Some(id) = self.ensure_block(bc) {
                         let iu = id as usize;
@@ -203,8 +202,35 @@ impl SparseTsdfVolume {
                 }
             }
         }
+        touched
+    }
 
-        // 2. Project and fuse voxels inside touched blocks in parallel via `moirai`.
+    /// Integrate a calibrated camera Z-depth map with optional camera-frame unit surface normals.
+    ///
+    /// Uses edge-preserving bilinear depth interpolation (falling back to nearest at discontinuities
+    /// `> truncation`). When `normals` are supplied, voxel updates are weighted by viewing-angle
+    /// cosine `(-ray_unit · normal_cam)` and grazing observations (`< 0.15`) are rejected.
+    pub fn integrate_with_normals<C: CameraModel<f64>>(
+        &mut self,
+        cam: &C,
+        pose: &CameraPose,
+        depth: &[f32],
+        normals: Option<&[[f32; 3]]>,
+        width: u32,
+        height: u32,
+    ) {
+        let w = width as usize;
+        let h = height as usize;
+        if w == 0 || h == 0 || depth.len() < w.saturating_mul(h) {
+            return;
+        }
+        let touched = self.mark_touched_blocks(cam, pose, depth, w, h);
+        if !touched.iter().any(|&flag| flag) {
+            return;
+        }
+
+        let block_span_vox = BLOCK_SIDE as i32;
+        let trunc = self.cfg.truncation;
         let vs = self.cfg.voxel_size;
         let step_x = pose.r * Vector3::new(vs, 0.0, 0.0);
         let step_y = pose.r * Vector3::new(0.0, vs, 0.0);
@@ -217,6 +243,7 @@ impl SparseTsdfVolume {
         let h_max = f64::from(height - 1);
         let block_coords = &self.block_coords;
         let touched_ref = &touched;
+        let valid_normals = normals.filter(|n| n.len() >= w.saturating_mul(h));
 
         moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
             &mut self.blocks,
@@ -250,19 +277,29 @@ impl SparseTsdfVolume {
                                 && uv.x < w_f
                                 && uv.y < h_f
                             {
-                                let u = uv.x.round().clamp(0.0, w_max) as u32;
-                                let v = uv.y.round().clamp(0.0, h_max) as u32;
-                                let d_obs = depth[(v * width + u) as usize];
-                                if d_obs.is_finite() && d_obs > 0.0 {
-                                    let sdf = f64::from(d_obs) - pc.z;
-                                    if sdf >= -trunc {
-                                        let val = (sdf * inv_trunc).min(1.0) as f32;
-                                        let idx = y_off + lx;
-                                        let w_old = blk.weight[idx];
-                                        let w_new = (w_old + 1.0).min(max_w);
-                                        blk.tsdf[idx] =
-                                            (blk.tsdf[idx] * w_old + val) / (w_old + 1.0);
-                                        blk.weight[idx] = w_new;
+                                let d_obs = Self::sample_depth_edge_preserving(
+                                    depth, w, h, uv.x, uv.y, trunc,
+                                );
+                                if let Some(d_obs) = d_obs {
+                                    let obs_w = Self::normal_weight(
+                                        valid_normals,
+                                        w,
+                                        uv.x.round().clamp(0.0, w_max) as usize,
+                                        uv.y.round().clamp(0.0, h_max) as usize,
+                                        pc,
+                                    );
+                                    if obs_w > 0.0 {
+                                        let sdf = d_obs - pc.z;
+                                        if sdf >= -trunc {
+                                            let val = (sdf * inv_trunc).min(1.0) as f32;
+                                            let idx = y_off + lx;
+                                            let w_old = blk.weight[idx];
+                                            let w_sum = w_old + obs_w;
+                                            let w_new = w_sum.min(max_w);
+                                            blk.tsdf[idx] =
+                                                (blk.tsdf[idx] * w_old + val * obs_w) / w_sum;
+                                            blk.weight[idx] = w_new;
+                                        }
                                     }
                                 }
                             }
@@ -274,6 +311,77 @@ impl SparseTsdfVolume {
                 }
             },
         );
+    }
+
+    #[inline]
+    fn sample_depth_edge_preserving(
+        depth: &[f32],
+        w: usize,
+        h: usize,
+        x: f64,
+        y: f64,
+        trunc: f64,
+    ) -> Option<f64> {
+        let x0 = x.floor().clamp(0.0, (w - 1) as f64) as usize;
+        let y0 = y.floor().clamp(0.0, (h - 1) as f64) as usize;
+        let x1 = (x0 + 1).min(w - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let d00 = f64::from(depth[y0 * w + x0]);
+        let d10 = f64::from(depth[y0 * w + x1]);
+        let d01 = f64::from(depth[y1 * w + x0]);
+        let d11 = f64::from(depth[y1 * w + x1]);
+        if d00.is_finite()
+            && d00 > 0.0
+            && d10.is_finite()
+            && d10 > 0.0
+            && d01.is_finite()
+            && d01 > 0.0
+            && d11.is_finite()
+            && d11 > 0.0
+        {
+            let d_min = d00.min(d10).min(d01).min(d11);
+            let d_max = d00.max(d10).max(d01).max(d11);
+            if d_max - d_min <= trunc {
+                let fx = x - x0 as f64;
+                let fy = y - y0 as f64;
+                let top = d00 * (1.0 - fx) + d10 * fx;
+                let bot = d01 * (1.0 - fx) + d11 * fx;
+                return Some(top * (1.0 - fy) + bot * fy);
+            }
+        }
+        let nx = x.round().clamp(0.0, (w - 1) as f64) as usize;
+        let ny = y.round().clamp(0.0, (h - 1) as f64) as usize;
+        let dn = f64::from(depth[ny * w + nx]);
+        (dn.is_finite() && dn > 0.0).then_some(dn)
+    }
+
+    #[inline]
+    fn normal_weight(
+        normals: Option<&[[f32; 3]]>,
+        w: usize,
+        u: usize,
+        v: usize,
+        pc: Vector3<f64>,
+    ) -> f32 {
+        let Some(norms) = normals else {
+            return 1.0;
+        };
+        let n = norms[v * w + u];
+        if !n.iter().all(|c| c.is_finite()) {
+            return 0.0;
+        }
+        let nc = Vector3::new(f64::from(n[0]), f64::from(n[1]), f64::from(n[2]));
+        let n_len = nc.norm();
+        let p_len = pc.norm();
+        if n_len <= 1e-6 || p_len <= 1e-6 {
+            return 0.0;
+        }
+        let cos_theta = -(pc.dot(nc)) / (p_len * n_len);
+        if cos_theta < 0.15 {
+            0.0
+        } else {
+            cos_theta.min(1.0) as f32
+        }
     }
 
     fn gradient_at(&self, vi: i32, vj: i32, vk: i32) -> [f64; 3] {

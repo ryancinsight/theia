@@ -985,6 +985,7 @@ fn tier2_middlebury_dino_ring_calibrated_mvs_and_tsdf_mesh() {
                 iterations: 3,
                 min_zncc: 0.5,
                 seed: 77 + i as u64,
+                ..PatchMatchConfig::default()
             },
             &mut ws,
         );
