@@ -315,8 +315,13 @@ impl BlockJacobi6x6Preconditioner {
                 let r0_start = row_ptr[base];
                 let r0_end = row_ptr[base + 1];
                 let r0_cols = &cols[r0_start..r0_end];
-                if r0_cols.len() == 1 && r0_cols[0] == base {
-                    // Fixed camera identity block: L = I_6 directly.
+                let is_diag_block = row_ptr[base + 6] - row_ptr[base] == 6
+                    && (0..6).all(|d| {
+                        let s = row_ptr[base + d];
+                        row_ptr[base + d + 1] == s + 1 && cols[s] == base + d
+                    });
+                if is_diag_block {
+                    // Pure diagonal 6×6 block (e.g. fixed camera identity block): L = diag(sqrt(D)).
                     blk.fill(0.0);
                     for d in 0..6 {
                         let v = vals[row_ptr[base + d]];
@@ -329,7 +334,15 @@ impl BlockJacobi6x6Preconditioner {
                     return;
                 }
                 let k0 = r0_cols.partition_point(|&c| c < base);
-                if k0 + 6 <= r0_cols.len() && r0_cols[k0] == base && r0_cols[k0 + 5] == base + 5 {
+                let is_aligned_dense6 = k0 + 6 <= r0_cols.len()
+                    && r0_cols[k0] == base
+                    && r0_cols[k0 + 5] == base + 5
+                    && (1..6).all(|d| {
+                        let s = row_ptr[base + d];
+                        let e = row_ptr[base + d + 1];
+                        s + k0 + 6 <= e && cols[s + k0] == base && cols[s + k0 + 5] == base + 5
+                    });
+                if is_aligned_dense6 {
                     for local_r in 0..6 {
                         let p = row_ptr[base + local_r] + k0;
                         blk[local_r * 6..local_r * 6 + 6].copy_from_slice(&vals[p..p + 6]);
@@ -2982,6 +2995,123 @@ mod tests {
                 rec[i],
                 x[i]
             );
+        }
+    }
+
+    #[test]
+    fn block_jacobi_preconditioner_mixed_fixed_free_intrinsic_block() {
+        // Mixed fixed/free 6-row block (simulating shared intrinsics with param[0] fixed and
+        // param[1..6] active coupled to camera 0): must NOT trigger the fixed-camera diagonal fast
+        // path and must satisfy M^{-1} (A_diag x) = x to machine precision.
+        let dim_m = 12usize;
+        let mut coo_m = CooMatrix::<f64>::new(dim_m, dim_m);
+        for i in 0..6 {
+            coo_m.push(i, i, 5.0 + i as f64);
+        }
+        coo_m.push(6, 6, 1.0);
+        for i in 7..12 {
+            coo_m.push(i, 0, -2.0);
+            coo_m.push(0, i, -2.0);
+            coo_m.push(i, i, 12.0 + (i - 7) as f64);
+            if i + 1 < 12 {
+                coo_m.push(i, i + 1, 1.25);
+                coo_m.push(i + 1, i, 1.25);
+            }
+        }
+        let csr_m = coo_m.to_csr();
+        let pre_m = BlockJacobi6x6Preconditioner::from_csr(dim_m, &csr_m);
+        let mut coo_diag = CooMatrix::<f64>::new(dim_m, dim_m);
+        for i in 0..6 {
+            coo_diag.push(i, i, 5.0 + i as f64);
+        }
+        coo_diag.push(6, 6, 1.0);
+        for i in 7..12 {
+            coo_diag.push(i, i, 12.0 + (i - 7) as f64);
+            if i + 1 < 12 {
+                coo_diag.push(i, i + 1, 1.25);
+                coo_diag.push(i + 1, i, 1.25);
+            }
+        }
+        let csr_diag = coo_diag.to_csr();
+        let op_diag = CsrLinearOperator {
+            csr: &csr_diag,
+            dim: dim_m,
+        };
+        let backend = LetoBackend::<f64>::default();
+        let xm = Array1::from_vec(
+            dim_m,
+            vec![
+                1.0, -1.0, 2.0, -0.5, 0.75, 1.5, 3.0, -2.0, 0.5, 1.25, -0.8, 2.2,
+            ],
+        )
+        .unwrap();
+        let mut axm = Array1::from_vec(dim_m, vec![0.0_f64; dim_m]).unwrap();
+        let mut recm = Array1::from_vec(dim_m, vec![0.0_f64; dim_m]).unwrap();
+        op_diag.apply(&backend, xm.view(), axm.view_mut()).unwrap();
+        pre_m.apply(&backend, axm.view(), recm.view_mut()).unwrap();
+        for i in 0..dim_m {
+            assert!(
+                (recm[i] - xm[i]).abs() < 1e-12,
+                "mixed fixed/free block idx={i}: got {}, expected {}",
+                recm[i],
+                xm[i]
+            );
+        }
+    }
+
+    #[test]
+    fn block_csr_schur_lut_boundary_512_vs_513() {
+        // Verify BlockCsrSchur LUT boundary (n_cams = 512 uses u16 blk_lut, n_cams = 513 uses
+        // binary-search fallback) produces identical block scatter-adds and damping.
+        for n_cams in [512usize, 513usize] {
+            let mut obs_ring = Vec::with_capacity(n_cams * 2);
+            for c in 0..n_cams {
+                obs_ring.push(BaObservation {
+                    camera_idx: c,
+                    point_idx: c,
+                    uv: Vector2::new(100.0, 100.0),
+                });
+                obs_ring.push(BaObservation {
+                    camera_idx: (c + 1) % n_cams,
+                    point_idx: c,
+                    uv: Vector2::new(110.0, 100.0),
+                });
+            }
+            let pt_csr = PointObsCsr::build(n_cams, &obs_ring).unwrap();
+            let mut fixed_r = vec![false; n_cams];
+            fixed_r[0] = true;
+            let schur = BlockCsrSchur::build(n_cams, &fixed_r, 0, &[], &pt_csr).unwrap();
+            assert_eq!(!schur.blk_lut.is_empty(), n_cams <= 512);
+            let mut reduced = ReducedSchur::Sparse(Box::new(schur));
+            {
+                let (layout, vals) = reduced.split_layout_and_values_mut();
+                let eye = FixedMatrix::<f64, 6, 6>::identity();
+                layout.add_cam_block(vals, 1, 2, &eye, 3.0);
+                layout.add_cam_block(vals, 2, 1, &eye, 3.0);
+                layout.add_cam_block(vals, n_cams - 1, n_cams - 1, &eye, 7.0);
+            }
+            let u_diag = vec![2.0_f64; n_cams * 6];
+            let mut rhs = vec![1.0_f64; n_cams * 6];
+            let spec = DampingSpec {
+                fixed_cameras: &fixed_r,
+                intr_off: n_cams * 6,
+                optimize_param: &[],
+                u_diag: &u_diag,
+                lambda: 0.5,
+            };
+            if let ReducedSchur::Sparse(ref mut s) = reduced {
+                s.apply_damping_and_fixed(&spec, &mut rhs);
+                let (vals, cols, rp) = s.csr.as_parts();
+                let last_row = (n_cams - 1) * 6;
+                let diag_val = (rp[last_row]..rp[last_row + 1])
+                    .find(|&p| cols[p] == last_row)
+                    .map(|p| vals[p])
+                    .unwrap();
+                assert!(
+                    (diag_val - 8.5).abs() < 1e-12,
+                    "n_cams={n_cams}: diag={diag_val}"
+                );
+            }
         }
     }
 }

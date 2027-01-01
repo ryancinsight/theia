@@ -269,4 +269,19 @@ fn shadow_aware_vertex_coloring_rejects_cast_shadows_and_lifts_dark_side() {
         "shadow lift failed or shifted chromaticity: {:?}",
         lifted[5]
     );
+
+    // NaN luminance_quantile must fall back to median (0.5), matching default config exactly.
+    let nan_q_cols = color_mesh_vertices_with_config(
+        &verts,
+        &norms,
+        &views,
+        VertexColorConfig {
+            min_normal_cos: 0.1,
+            depth_tol: 4.0,
+            luminance_quantile: f64::NAN,
+            ..VertexColorConfig::default()
+        },
+    );
+    let med_cols = color_mesh_vertices_occluded(&verts, &norms, &views, 0.1, 4.0);
+    assert_eq!(nan_q_cols, med_cols);
 }

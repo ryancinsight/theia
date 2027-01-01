@@ -166,7 +166,11 @@ fn blend_vertex_samples(
             &mut heap_lums
         };
         lums.sort_by(f64::total_cmp);
-        let q = cfg.luminance_quantile.clamp(0.0, 1.0);
+        let q = if cfg.luminance_quantile.is_finite() {
+            cfg.luminance_quantile.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         let q_idx = if (q - 0.5).abs() <= 1e-12 {
             lums.len() / 2
         } else {
@@ -228,8 +232,9 @@ fn apply_mesh_shadow_lift(colors: &mut [[u8; 3]], observed: &[bool], strength: f
     if y_vals.len() < 8 {
         return;
     }
-    y_vals.sort_by(f64::total_cmp);
-    let y_ref = y_vals[(y_vals.len() - 1) * 90 / 100].clamp(0.08, 0.95);
+    let k90 = (y_vals.len() - 1) * 90 / 100;
+    let (_, nth, _) = y_vals.select_nth_unstable_by(k90, f64::total_cmp);
+    let y_ref = (*nth).clamp(0.08, 0.95);
     for (col, &obs) in colors.iter_mut().zip(observed) {
         if !obs {
             continue;
@@ -278,62 +283,66 @@ pub fn color_mesh_vertices_with_config<C: CameraModel<f64> + Sync>(
     if vertices.is_empty() || views.is_empty() {
         return vec![cfg.fallback_rgb; vertices.len()];
     }
-    let per_vert: Vec<([u8; 3], bool)> =
-        moirai::map_collect_index_with::<moirai::Parallel, _, _>(vertices.len(), |vi| {
-            let pw = Vector3::from(vertices[vi]);
-            let nw = normals.get(vi).copied().and_then(|n| {
-                let v = Vector3::from(n);
-                let len = v.norm();
-                if len > 1e-8 {
-                    Some(v * (1.0 / len))
-                } else {
-                    None
-                }
-            });
-            let mut stack_buf = [([0.0_f64; 3], 0.0_f64, 0.0_f64); 32];
-            let mut stack_len = 0usize;
-            let mut heap_buf = Vec::<([f64; 3], f64, f64)>::new();
-            for view in views {
-                let Some((uv, cosine)) =
-                    view.visible_projection(pw, nw, cfg.min_normal_cos, cfg.depth_tol)
-                else {
-                    continue;
-                };
-                let cos_w = cosine.max(1e-3);
-                let w = cos_w * cos_w;
-                let Some(rgb) = sample_view_rgb(view.rgb, uv.x, uv.y, cfg.bilinear) else {
-                    continue;
-                };
-                let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-                let entry = (rgb, w, lum);
-                if heap_buf.is_empty() && stack_len < stack_buf.len() {
-                    stack_buf[stack_len] = entry;
-                    stack_len += 1;
-                } else {
-                    if heap_buf.is_empty() {
-                        heap_buf.reserve(views.len());
-                        heap_buf.extend_from_slice(&stack_buf[..stack_len]);
-                    }
-                    heap_buf.push(entry);
-                }
-            }
-            let slice = if heap_buf.is_empty() {
-                &stack_buf[..stack_len]
+    let sample_vertex = |vi: usize| -> ([u8; 3], bool) {
+        let pw = Vector3::from(vertices[vi]);
+        let nw = normals.get(vi).copied().and_then(|n| {
+            let v = Vector3::from(n);
+            let len = v.norm();
+            if len > 1e-8 {
+                Some(v * (1.0 / len))
             } else {
-                &heap_buf[..]
-            };
-            blend_vertex_samples(slice, &cfg).map_or((cfg.fallback_rgb, false), |col| (col, true))
+                None
+            }
         });
+        let mut stack_buf = [([0.0_f64; 3], 0.0_f64, 0.0_f64); 32];
+        let mut stack_len = 0usize;
+        let mut heap_buf = Vec::<([f64; 3], f64, f64)>::new();
+        for view in views {
+            let Some((uv, cosine)) =
+                view.visible_projection(pw, nw, cfg.min_normal_cos, cfg.depth_tol)
+            else {
+                continue;
+            };
+            let cos_w = cosine.max(1e-3);
+            let w = cos_w * cos_w;
+            let Some(rgb) = sample_view_rgb(view.rgb, uv.x, uv.y, cfg.bilinear) else {
+                continue;
+            };
+            let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+            let entry = (rgb, w, lum);
+            if heap_buf.is_empty() && stack_len < stack_buf.len() {
+                stack_buf[stack_len] = entry;
+                stack_len += 1;
+            } else {
+                if heap_buf.is_empty() {
+                    heap_buf.reserve(views.len());
+                    heap_buf.extend_from_slice(&stack_buf[..stack_len]);
+                }
+                heap_buf.push(entry);
+            }
+        }
+        let slice = if heap_buf.is_empty() {
+            &stack_buf[..stack_len]
+        } else {
+            &heap_buf[..]
+        };
+        blend_vertex_samples(slice, &cfg).map_or((cfg.fallback_rgb, false), |col| (col, true))
+    };
 
+    if !(cfg.shadow_lift.is_finite() && cfg.shadow_lift > 0.0) {
+        return moirai::map_collect_index_with::<moirai::Parallel, _, _>(vertices.len(), |vi| {
+            sample_vertex(vi).0
+        });
+    }
+    let per_vert: Vec<([u8; 3], bool)> =
+        moirai::map_collect_index_with::<moirai::Parallel, _, _>(vertices.len(), sample_vertex);
     let mut colors = Vec::with_capacity(per_vert.len());
     let mut observed = Vec::with_capacity(per_vert.len());
     for (c, obs) in per_vert {
         colors.push(c);
         observed.push(obs);
     }
-    if cfg.shadow_lift > 0.0 {
-        apply_mesh_shadow_lift(&mut colors, &observed, cfg.shadow_lift);
-    }
+    apply_mesh_shadow_lift(&mut colors, &observed, cfg.shadow_lift);
     colors
 }
 
