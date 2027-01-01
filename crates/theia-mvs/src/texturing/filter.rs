@@ -1,15 +1,16 @@
 //! Texture sampling, low-pass filtering and gutter dilation.
-use theia_core::RgbImage;
+use super::workspace;
+use theia_core::{Result, RgbImage};
 /// Fast separable 5-tap box low-pass filter on an RGB image for two-band texture blending.
-pub(super) fn compute_low_pass_rgb(rgb: &RgbImage) -> Vec<[f32; 3]> {
+pub(super) fn compute_low_pass_rgb(rgb: &RgbImage) -> Result<Vec<[f32; 3]>> {
     let w = rgb.width() as usize;
     let h = rgb.height() as usize;
     let n = w * h;
     if n == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let raw = rgb.as_raw();
-    let mut tmp = vec![[0.0_f32; 3]; n];
+    let mut tmp = workspace::filled(n, [0.0_f32; 3])?;
     for y in 0..h {
         let row = y * w;
         for x in 0..w {
@@ -26,7 +27,7 @@ pub(super) fn compute_low_pass_rgb(rgb: &RgbImage) -> Vec<[f32; 3]> {
             tmp[row + x] = [sr * inv, sg * inv, sb * inv];
         }
     }
-    let mut out = vec![[0.0_f32; 3]; n];
+    let mut out = workspace::filled(n, [0.0_f32; 3])?;
     for y in 0..h {
         let y0 = y.saturating_sub(2);
         let y1 = (y + 2).min(h - 1);
@@ -43,7 +44,7 @@ pub(super) fn compute_low_pass_rgb(rgb: &RgbImage) -> Vec<[f32; 3]> {
             out[row + x] = [sr * inv, sg * inv, sb * inv];
         }
     }
-    out
+    Ok(out)
 }
 
 #[inline]
@@ -127,7 +128,12 @@ pub(super) fn sample_f32_plane_bilinear(
     ]
 }
 
-pub(super) fn dilate_atlas_gutters_rgba(rgba: &mut [u8], w: usize, h: usize, passes: u32) {
+pub(super) fn dilate_atlas_gutters_rgba(
+    rgba: &mut [u8],
+    w: usize,
+    h: usize,
+    passes: u32,
+) -> Result<()> {
     const OFFSETS: [(isize, isize); 8] = [
         (-1, 0),
         (1, 0),
@@ -139,9 +145,10 @@ pub(super) fn dilate_atlas_gutters_rgba(rgba: &mut [u8], w: usize, h: usize, pas
         (1, 1),
     ];
     if passes == 0 || w == 0 || h == 0 {
-        return;
+        return Ok(());
     }
-    let mut next = rgba.to_vec();
+    let mut next = workspace::reserve(rgba.len())?;
+    next.extend_from_slice(rgba);
     for _ in 0..passes {
         let mut changed = false;
         for y in 0..h {
@@ -182,4 +189,5 @@ pub(super) fn dilate_atlas_gutters_rgba(rgba: &mut [u8], w: usize, h: usize, pas
         }
         rgba.copy_from_slice(&next);
     }
+    Ok(())
 }

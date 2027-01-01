@@ -137,7 +137,9 @@ fn geometry_storage() {
         // Each duplicate spans all eight rows. Per face allow one borrowed
         // connectivity pointer, six UV coordinates, inverse area, four
         // raster bounds, and eight row indices. Mesh and image size are fixed.
-        let per_face = 7 * size_of::<f64>() + 13 * size_of::<usize>();
+        let raster = 7 * size_of::<f64>() + 3 * size_of::<usize>();
+        let alignment = align_of::<f64>().max(align_of::<usize>());
+        let per_face = raster.next_multiple_of(alignment) + 10 * size_of::<usize>();
         if let Some((count, bytes)) = previous {
             assert!(
                 delta.bytes_allocated <= bytes + (n - count) * per_face,
@@ -167,4 +169,26 @@ fn invalid_raster_size_and_missing_uv_face_are_errors() {
         bake(&layout),
         Err(TheiaError::InvalidImageBuffer { .. })
     ));
+}
+
+#[test]
+fn invalid_uv_corner_is_rejected_by_both_kernels_and_export() {
+    let _guard = trace();
+    let (mesh, mut layout) = info_span!("arrange").in_scope(|| triangle(0.5));
+    layout.face_uvs[0][1] = layout.uvs.len();
+    let cfg = TextureBakeConfig::default();
+    let rgb = RgbImage::from_pixel(8, 8, &[1, 2, 3]).expect("image");
+    let errors = info_span!("act").in_scope(|| {
+        [
+            bake_texture_atlas::<Pinhole<f64>>(&mesh, &layout, &[], cfg).expect_err("invalid uv"),
+            bake_texture_atlas_with::<Pinhole<f64>, WeightedAverageBlend>(&mesh, &layout, &[], cfg)
+                .expect_err("invalid uv"),
+            encode_textured_obj_assets(&mesh, &layout, &rgb, "a.mtl", "a.png")
+                .expect_err("invalid uv"),
+        ]
+    });
+    let _assert = info_span!("assert").entered();
+    for error in errors {
+        assert!(matches!(error,TheiaError::Numerical(msg) if msg.contains("face_uvs")));
+    }
 }

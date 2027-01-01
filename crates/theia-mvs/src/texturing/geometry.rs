@@ -21,8 +21,8 @@ fn validate_vertices(mesh: &IndexedMesh<f64>) -> Result<()> {
 /// scale. A common scale s multiplies every area contribution by s², which
 /// cancels when normalizing the sum. Keep the stored normal on cancellation,
 /// matching Gaia's area weighting for OBJ export.
-pub(super) fn shading_normals(mesh: &IndexedMesh<f64>) -> Vec<Vector3<f64>> {
-    let mut sums = vec![Vector3::zeros(); mesh.vertices.len()];
+pub(super) fn shading_normals(mesh: &IndexedMesh<f64>) -> Result<Vec<Vector3<f64>>> {
+    let mut sums = super::workspace::filled(mesh.vertices.len(), Vector3::zeros())?;
     for face in mesh.faces.iter() {
         let [a, b, c] = face.vertices.map(|id| mesh.vertices.position(id));
         if let Some((cross, _)) = triangle_cross(a, b, c) {
@@ -39,7 +39,7 @@ pub(super) fn shading_normals(mesh: &IndexedMesh<f64>) -> Vec<Vector3<f64>> {
             vertex.normal
         };
     }
-    sums
+    Ok(sums)
 }
 
 pub(super) fn validate(mesh: &IndexedMesh<f64>, layout: &gaia::UvAtlasLayout) -> Result<()> {

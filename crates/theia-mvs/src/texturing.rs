@@ -7,6 +7,7 @@ use gaia::domain::core::index::VertexId;
 pub use gaia::{IndexedMesh, UvAtlasConfig, UvAtlasLayout, parameterize_mesh_uv};
 mod filter;
 mod geometry;
+mod workspace;
 use filter::{
     compute_low_pass_rgb, dilate_atlas_gutters_rgba, sample_f32_plane_bilinear, sample_rgb_bilinear,
 };
@@ -156,12 +157,14 @@ pub fn bake_texture_atlas_with<C: CameraModel<f64> + Sync, B: TextureBlendKernel
     // Validate the pixel extent before allocating any row buckets.
     let mut rgba =
         theia_core::RgbaImage::try_new(layout.atlas_width, layout.atlas_height)?.into_raw();
-    let normals = geometry::shading_normals(mesh);
+    let normals = geometry::shading_normals(mesh)?;
 
     let low_pass_planes: Vec<Vec<[f32; 3]>> = if B::NEEDS_LOW_PASS {
         moirai::map_collect_with::<moirai::Parallel, _, _, _>(views, |v| {
             compute_low_pass_rgb(v.rgb)
         })
+        .into_iter()
+        .collect::<Result<_>>()?
     } else {
         Vec::new()
     };
@@ -170,9 +173,9 @@ pub fn bake_texture_atlas_with<C: CameraModel<f64> + Sync, B: TextureBlendKernel
     // parallel baking (2 allocations instead of `atlas_height` heap `Vec`s).
     let aw_f = aw as f64;
     let ah_f = ah as f64;
-    let mut tris = Vec::<RasterTri>::with_capacity(mesh.faces.len());
-    let mut tri_y_ranges = Vec::<(usize, usize)>::with_capacity(mesh.faces.len());
-    let mut row_counts = vec![0usize; ah];
+    let mut tris = workspace::reserve::<RasterTri>(mesh.faces.len())?;
+    let mut tri_y_ranges = workspace::reserve::<(usize, usize)>(mesh.faces.len())?;
+    let mut row_counts = workspace::filled(ah, 0usize)?;
 
     for (face, &[t0, t1, t2]) in mesh.faces.iter().zip(&layout.face_uvs) {
         let [uv0, uv1, uv2] = [t0, t1, t2].map(|index| layout.uvs[index]);
@@ -215,7 +218,7 @@ pub fn bake_texture_atlas_with<C: CameraModel<f64> + Sync, B: TextureBlendKernel
             *count += 1;
         }
     }
-    let mut row_offsets = Vec::with_capacity(ah + 1);
+    let mut row_offsets = workspace::reserve(ah + 1)?;
     let mut total_refs = 0usize;
     row_offsets.push(0);
     for &c in &row_counts {
@@ -224,12 +227,9 @@ pub fn bake_texture_atlas_with<C: CameraModel<f64> + Sync, B: TextureBlendKernel
             .ok_or(TheiaError::Numerical("atlas row reference count overflow"))?;
         row_offsets.push(total_refs);
     }
-    let mut row_tris = Vec::new();
-    row_tris
-        .try_reserve_exact(total_refs)
-        .map_err(|_| TheiaError::Numerical("atlas row references exceed capacity"))?;
-    row_tris.resize(total_refs, 0usize);
-    let mut write_heads = row_offsets[..ah].to_vec();
+    let mut row_tris = workspace::filled(total_refs, 0usize)?;
+    let mut write_heads = row_counts;
+    write_heads.copy_from_slice(&row_offsets[..ah]);
     for (tri_idx, &(min_y, max_y)) in tri_y_ranges.iter().enumerate() {
         for head in &mut write_heads[min_y..=max_y] {
             row_tris[*head] = tri_idx;
@@ -377,7 +377,7 @@ pub fn bake_texture_atlas_with<C: CameraModel<f64> + Sync, B: TextureBlendKernel
         },
     );
 
-    dilate_atlas_gutters_rgba(&mut rgba, aw, ah, cfg.gutter_dilation_px);
+    dilate_atlas_gutters_rgba(&mut rgba, aw, ah, cfg.gutter_dilation_px)?;
     // Compact in increasing order. Each RGB destination ends before the
     // next unread RGBA source because 3(i+1) <= 4(i+1).
     for i in 0..rgba.len() / 4 {
