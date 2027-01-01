@@ -75,6 +75,32 @@ $$\underbrace{(U_\lambda - B W_\lambda^{-1} B^\top)}_{S}\,\Delta c = g_c - B W_\
   equiangular subpixel refinement (Haller & Nedevschi, CVPR 2012), optional
   uniqueness margin filtering, bilateral `3×3` median, L–R consistency, and
   speckle pruning.
+- **Adaptive-Path & Adaptive-Scale Stereo (`theia_mvs::adaptive_stereo`):**
+  - *Guided Image Filter (`GuidedFilterAggregation`, He et al., TPAMI 2013):*
+    solves local ridge regression $q_i = a_k I_i + b_k$ in $O(WHD)$ independent
+    of radius via exact edge-clamped 2D sliding-box moments, guaranteeing
+    $\nabla q = a_k \nabla I$ so disparity edges lock strictly to guide edges.
+  - *Non-Local Minimum Spanning Tree (`MstAggregation`, Yang, CVPR 2012):*
+    extracts the exact 4-connected MST in linear $O(WH)$ via 256-bucket radix
+    Kruskal + path-compressed Union-Find and runs exact two-pass tree DP
+    (`leaf → root`, `root → leaf`) with edge similarity $S(p,q) = \exp(-|I(p)-I(q)|/\sigma)$.
+  - *CRLB-Guided Hierarchical Coarse-to-Fine `tSGM` (`stereo_hierarchical_sgm_with_workspace`):*
+    propagates coarse disparity priors $2 d^{(s+1)}$ to narrow fine-scale search
+    to $\pm r$ in verified smooth interiors, reopens full disparity search at
+    edges ($|\nabla I| \ge \tau_{\text{edge}}$), and uses local horizontal
+    Fisher information $\mathcal{I} = \mathrm{mean}(\partial_x I)^2$ (Cramér–Rao
+    denominator) to retain coarse-scale disparities in low-texture zones at
+    reduced confidence `(0.3..=0.7]` while keeping raw provenance in `scale_used`.
+  - *Opt-In Strictly Convex Edge-Stopped Variational Completion (`complete_disparity_variational`):*
+    initializes gaps via the epipolar half-occlusion law (background minimum
+    disparity across depth jumps), then minimizes the strictly convex SPD
+    quadratic energy over $\Omega_{\text{gap}}$ with Dirichlet boundary
+    conditions on $\Omega_{\text{valid}}$:
+    $$E(d) = \alpha \sum_{(p,q)\in\mathcal{N}_4} g_{pq}(d_p - d_q)^2 + \beta \sum_p \Big[g_{p,x}^{(2)}(\Delta_{xx} d_p)^2 + g_{p,y}^{(2)}(\Delta_{yy} d_p)^2\Big]$$
+    using Jacobi-PCG, reconstructing exact slanted planes when $\alpha = 0$,
+    halting across intensity edges via $g_{pq} = \max(\exp(-|I_p - I_q|/\sigma), g_{\min})$,
+    preserving raw observations bit-identically, and returning per-pixel geodesic
+    edge-distance confidence in `(0, 1)`.
 - **2-Pass Geometric-Consistency Slanted-Plane PatchMatch MVS (`theia_mvs::patchmatch`, `theia_mvs::gpu`):**
   propagates 3-D plane hypotheses $(z, n)$ via exact plane-induced homography
   $H = R_{\text{rel}} + (t_{\text{rel}} n^\top) / d_{\text{plane}}$, bilateral

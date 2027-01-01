@@ -9,6 +9,7 @@
     clippy::indexing_slicing
 )]
 
+pub mod adaptive_stereo;
 pub mod depth_filter;
 #[cfg(feature = "gpu")]
 pub mod gpu;
@@ -18,6 +19,13 @@ pub mod sparse_tsdf;
 pub mod texturing;
 pub mod tsdf;
 pub mod zncc;
+
+pub use adaptive_stereo::{
+    AdaptiveStereoWorkspace, CostAggregationPolicy, DisparityCompletionResult,
+    GuidedFilterAggregation, HierarchicalSgmConfig, HierarchicalSgmResult, MstAggregation,
+    VariationalFillConfig, complete_disparity_variational, stereo_adaptive_aggregate_with,
+    stereo_guided_sgm_with_workspace, stereo_hierarchical_sgm_with_workspace,
+};
 
 pub use depth_filter::{
     DepthFilterConfig, DepthView, filter_depth_maps, prune_isolated_depth_speckles,
