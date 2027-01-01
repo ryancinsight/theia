@@ -67,7 +67,7 @@ $$\underbrace{(U_\lambda - B W_\lambda^{-1} B^\top)}_{S}\,\Delta c = g_c - B W_\
 
 - **8-Path AD-Census SGM (`theia_mvs::sgm`):** computes a 24-bit `5×5` (or
   62-bit `9×7`) Census transform combined with truncated AD (`ad_weight = 2`,
-  `p1 = 12`, `p2 = 72`, `edge_grad_scale = 8` in `SgmConfig::high_quality()`) or
+  `p1 = 12`, `p2 = 72`, `edge_grad_scale = 4` in `SgmConfig::high_quality()`) or
   symmetric Birchfield–Tomasi (PAMI 1998) pixel dissimilarity, fused 3-path
   `u16` scanline DP aggregation with Hirschmüller edge-adaptive $P_2$ (optionally
   driven by illumination-invariant Weber–Fechner log-luminance gradients
@@ -134,10 +134,14 @@ $$\underbrace{(U_\lambda - B W_\lambda^{-1} B^\top)}_{S}\,\Delta c = g_c - B W_\
   Shannon entropy, Munteanu–Rosa Sobel edge richness, foreground
   shadow-presence-gated shadow recovery
   $\alpha = \operatorname{clamp}((N_{\text{sh}} / N_{\text{fg}}) / 0.20, 0, 1)$,
-  a clipping penalty, and a bright-zone fidelity penalty
+  a clipping + flat-region noise-amplification penalty
+  (`ContrastFitnessConfig::clip_penalty`, penalizing both newly clipped pixels
+  and excess Sobel gradient on originally smooth pixels with gradient magnitude
+  `< 24`), and a bright-zone fidelity penalty
   (`ContrastFitnessConfig::lit_drift_penalty`, penalizing mean
   $|I_{\text{enh}} - I| / 255$ over well-lit pixels $I \ge \text{shadow\_ceil}$
   weighted by $1 + 7(1 - \alpha)$) over shadow-weighted CLAHE
   ($w_c(u) = w_c(0.15 + 0.85(1-u)^2)$), highlight-tapered Retinex
-  ($w_r(u) = w_r(1 - 0.65 u^2)$), and shadow gamma, deterministically seeded via
+  ($w_r(u) = w_r(1 - 0.65 u^2)$), and shadow gamma (`shadow_gamma <= 1.0`,
+  `clip_limit <= 3.0`, `clahe_blend <= 1.0`), deterministically seeded via
   Atlas `tyche-core`.

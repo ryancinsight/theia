@@ -812,13 +812,32 @@ fn hist_entropy(hist: &[u32; 256], tot: usize) -> f64 {
     h_val
 }
 
+#[inline]
+fn sobel_mag_at(buf: &[u8], w: usize, x: usize, y: usize) -> f64 {
+    let rm = (y - 1) * w;
+    let rc = y * w;
+    let rp = (y + 1) * w;
+    let tl = f64::from(buf[rm + x - 1]);
+    let tc = f64::from(buf[rm + x]);
+    let tr = f64::from(buf[rm + x + 1]);
+    let ml = f64::from(buf[rc + x - 1]);
+    let mr = f64::from(buf[rc + x + 1]);
+    let bl = f64::from(buf[rp + x - 1]);
+    let bc = f64::from(buf[rp + x]);
+    let br = f64::from(buf[rp + x + 1]);
+    let gx = -tl + tr - 2.0 * ml + 2.0 * mr - bl + br;
+    let gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
+    gx.hypot(gy)
+}
+
 /// Evaluate shadow-aware perceptual contrast fitness (higher is better) of candidate image
 /// `enhanced` relative to `original`.
 ///
 /// Combines foreground Shannon entropy, Munteanu–Rosa Sobel edge richness
-/// `ln(ln(E_sum + 1) + 1) * (n_edges / N_fg)`, shadow-zone entropy & gradient recovery, and a
-/// clipping / over-enhancement penalty so metaheuristic optimizers (`GWO`, `BAT`) recover
-/// shadow detail without blowing out highlights or amplifying noise.
+/// `ln(ln(E_sum + 1) + 1) * (n_edges / N_fg)`, shadow-zone entropy & gradient recovery, a
+/// clipping + flat-region Sobel noise-amplification penalty (excess gradient where original
+/// Sobel magnitude `< 24`), and a bright-zone fidelity penalty so metaheuristic optimizers
+/// (`GWO`, `BAT`) recover shadow detail without blowing out highlights or amplifying noise.
 #[must_use]
 pub fn contrast_fitness(
     original: &[u8],
@@ -869,26 +888,17 @@ pub fn contrast_fitness(
     let mut edge_cnt = 0usize;
     let mut sh_grad_sum = 0.0_f64;
     let mut sh_grad_cnt = 0usize;
+    let mut flat_noise_sum = 0.0_f64;
+    let mut flat_cnt = 0usize;
     for y in 1..(h - 1) {
-        let rm = (y - 1) * w;
         let rc = y * w;
-        let rp = (y + 1) * w;
         for x in 1..(w - 1) {
             let orig = original[rc + x];
             if orig < cfg.bg_floor {
                 continue;
             }
-            let tl = f64::from(enhanced[rm + x - 1]);
-            let tc = f64::from(enhanced[rm + x]);
-            let tr = f64::from(enhanced[rm + x + 1]);
-            let ml = f64::from(enhanced[rc + x - 1]);
-            let mr = f64::from(enhanced[rc + x + 1]);
-            let bl = f64::from(enhanced[rp + x - 1]);
-            let bc = f64::from(enhanced[rp + x]);
-            let br = f64::from(enhanced[rp + x + 1]);
-            let gx = -tl + tr - 2.0 * ml + 2.0 * mr - bl + br;
-            let gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
-            let mag = gx.hypot(gy);
+            let omag = sobel_mag_at(original, w, x, y);
+            let mag = sobel_mag_at(enhanced, w, x, y);
             edge_sum += mag;
             if mag > 40.0 {
                 edge_cnt += 1;
@@ -897,11 +907,20 @@ pub fn contrast_fitness(
                 sh_grad_sum += mag;
                 sh_grad_cnt += 1;
             }
+            if omag < 24.0 {
+                flat_noise_sum += (mag - omag).max(0.0);
+                flat_cnt += 1;
+            }
         }
     }
     let mr_edge = (edge_sum.ln_1p()).ln_1p() * (edge_cnt as f64 / fg_count as f64);
     let sh_grad = if sh_grad_cnt > 0 {
         (sh_grad_sum / sh_grad_cnt as f64).ln_1p()
+    } else {
+        0.0
+    };
+    let flat_noise = if flat_cnt > 0 {
+        (flat_noise_sum / flat_cnt as f64) / 255.0
     } else {
         0.0
     };
@@ -916,7 +935,7 @@ pub fn contrast_fitness(
     finite_or_zero(cfg.entropy_weight) * h_fg
         + finite_or_zero(cfg.edge_weight) * mr_edge
         + finite_or_zero(cfg.shadow_weight) * shadow_presence * (0.5 * h_sh + 0.5 * sh_grad)
-        - finite_or_zero(cfg.clip_penalty) * clip_frac * 10.0
+        - finite_or_zero(cfg.clip_penalty) * (clip_frac + flat_noise) * 10.0
         - finite_or_zero(cfg.lit_drift_penalty) * lit_fidelity_mult * lit_drift * 10.0
 }
 
@@ -1775,5 +1794,51 @@ mod tests {
                 rep.params.clahe_blend
             );
         }
+
+        // Flat-region noise amplification (2x2 blocks, outside Sobel's 1-px checkerboard nullspace)
+        // must be penalized by clip_penalty and reduce fitness below clean on strong noise.
+        let flat_orig = vec![64u8; 32 * 32];
+        let mut flat_noisy = flat_orig.clone();
+        for y in 0..32usize {
+            for x in 0..32usize {
+                if ((x / 2) + (y / 2)) % 2 == 0 {
+                    flat_noisy[y * 32 + x] = 88;
+                } else {
+                    flat_noisy[y * 32 + x] = 40;
+                }
+            }
+        }
+        let fit_clean = contrast_fitness(
+            &flat_orig,
+            &flat_orig,
+            32,
+            32,
+            ContrastFitnessConfig::default(),
+        );
+        let fit_noisy = contrast_fitness(
+            &flat_orig,
+            &flat_noisy,
+            32,
+            32,
+            ContrastFitnessConfig::default(),
+        );
+        let fit_noisy_unpenalized = contrast_fitness(
+            &flat_orig,
+            &flat_noisy,
+            32,
+            32,
+            ContrastFitnessConfig {
+                clip_penalty: 0.0,
+                ..ContrastFitnessConfig::default()
+            },
+        );
+        assert!(
+            fit_noisy < fit_noisy_unpenalized - 2.0,
+            "expected clip_penalty to strongly penalize flat-region noise: pen={fit_noisy:.4} vs unpen={fit_noisy_unpenalized:.4}"
+        );
+        assert!(
+            fit_noisy < fit_clean,
+            "expected strong flat-region noise to reduce fitness below clean: noisy={fit_noisy:.4} vs clean={fit_clean:.4}"
+        );
     }
 }

@@ -1410,7 +1410,7 @@ fn tier2_dolls_multimaterial_dark_albedo_noise() {
     );
     let n_lit = lit_samples.len();
     let n_dark = dark_samples.len();
-    let img_w = (n_lit + 2 * n_dark) as u32;
+    let img_w = (n_lit + 3 * n_dark) as u32;
     let cam = Pinhole::try_new(100.0, 100.0, f64::from(img_w) * 0.5, 4.0).unwrap();
     let pose = CameraPose::new(CameraPose::identity().r, Vector3::new(0.0, 0.0, 100.0));
     let offsets: [i16; 4] = [-12, -6, 6, 12];
@@ -1424,14 +1424,16 @@ fn tier2_dolls_multimaterial_dark_albedo_noise() {
                     raw[off..off + 3].copy_from_slice(&c);
                 }
                 for (i, &c) in dark_samples.iter().enumerate() {
+                    let off_clean = (y * img_w as usize + n_lit + i) * 3;
+                    raw[off_clean..off_clean + 3].copy_from_slice(&c);
                     let dn = d.clamp(-2, 2);
-                    let off = (y * img_w as usize + n_lit + i) * 3;
+                    let off = (y * img_w as usize + n_lit + n_dark + i) * 3;
                     raw[off..off + 3].copy_from_slice(&[
                         (i16::from(c[0]) + dn).clamp(0, 255) as u8,
                         (i16::from(c[1]) + dn).clamp(0, 255) as u8,
                         (i16::from(c[2]) + dn).clamp(0, 255) as u8,
                     ]);
-                    let off_c = (y * img_w as usize + n_lit + n_dark + i) * 3;
+                    let off_c = (y * img_w as usize + n_lit + 2 * n_dark + i) * 3;
                     raw[off_c..off_c + 3].copy_from_slice(&[
                         (i16::from(c[0]) + d).clamp(0, 255) as u8,
                         (i16::from(c[1]) + d).clamp(0, 255) as u8,
@@ -1464,21 +1466,31 @@ fn tier2_dolls_multimaterial_dark_albedo_noise() {
     );
     let orig_dark_mean: f64 =
         dark_samples.iter().copied().map(rec709_lum).sum::<f64>() / n_dark as f64;
-    let noisy_dark_mean: f64 = out[n_lit..n_lit + n_dark]
+    let clean_dark_mean: f64 = out[n_lit..n_lit + n_dark]
         .iter()
         .copied()
         .map(rec709_lum)
         .sum::<f64>()
         / n_dark as f64;
-    let cast_dark_mean: f64 = out[n_lit + n_dark..]
+    let noisy_dark_mean: f64 = out[n_lit + n_dark..n_lit + 2 * n_dark]
+        .iter()
+        .copied()
+        .map(rec709_lum)
+        .sum::<f64>()
+        / n_dark as f64;
+    let cast_dark_mean: f64 = out[n_lit + 2 * n_dark..]
         .iter()
         .copied()
         .map(rec709_lum)
         .sum::<f64>()
         / n_dark as f64;
     println!(
-        "[tier2 Dolls multi-material dark-albedo n={n_dark}] orig_Y={orig_dark_mean:.2} noisy(±2DN)_Y={noisy_dark_mean:.2} cast(±12DN)_Y={cast_dark_mean:.2} delta={:.2}",
+        "[tier2 Dolls multi-material dark-albedo n={n_dark}] orig_Y={orig_dark_mean:.2} clean_Y={clean_dark_mean:.2} noisy(±2DN)_Y={noisy_dark_mean:.2} cast(±12DN)_Y={cast_dark_mean:.2} delta={:.2}",
         cast_dark_mean - noisy_dark_mean
+    );
+    assert!(
+        (noisy_dark_mean - clean_dark_mean).abs() < 0.25,
+        "±2 DN noise drifted dark albedo away from clean baseline: clean={clean_dark_mean:.2} noisy={noisy_dark_mean:.2}"
     );
     assert!(
         cast_dark_mean > noisy_dark_mean + 8.0,

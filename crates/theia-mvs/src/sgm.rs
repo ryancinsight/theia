@@ -105,7 +105,7 @@ impl SgmConfig {
             p2: 72,
             lr_check_max_diff: Some(1.5),
             ad_weight: 2,
-            edge_grad_scale: 8,
+            edge_grad_scale: 4,
             median_filter: true,
             speckle_window: 48,
             speckle_range: 1.5,
