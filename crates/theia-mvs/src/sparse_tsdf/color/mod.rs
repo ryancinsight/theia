@@ -137,9 +137,15 @@ fn sample_view_rgb(rgb: &RgbImage, x: f64, y: f64, bilinear: bool) -> Option<[f6
         ]);
     }
     let (px, py) = (x.round(), y.round());
-    // Validate the rounded coordinates before narrowing. Out-of-frame
+    // Validate the rounded coordinates before narrowing. Non-finite or out-of-frame
     // values above u32::MAX must never alias a valid pixel.
-    if px < 0.0 || py < 0.0 || px >= f64::from(fw) || py >= f64::from(fh) {
+    if !px.is_finite()
+        || !py.is_finite()
+        || px < 0.0
+        || py < 0.0
+        || px >= f64::from(fw)
+        || py >= f64::from(fh)
+    {
         return None;
     }
     let p = rgb.pixel(px as u32, py as u32)?;
@@ -227,15 +233,19 @@ struct VertexShadowMeta {
 /// Lifts shadowed vertices smoothly toward the mesh's 90th-percentile lit luminance while
 /// preserving highlights and exact CIE chromaticity ratios. Uses multi-view luminance spread to
 /// apply full lift to cast shadows and mid-dark recesses while smoothly attenuating lift on
-/// vertices that are uniformly near-black across `>= 3` agreeing views (preserving genuine dark
-/// albedo on multi-material scenes).
-fn apply_mesh_shadow_lift(colors: &mut [[u8; 3]], meta: &[VertexShadowMeta], strength: f64) {
-    let lift = strength.clamp(0.0, 1.0);
-    if lift <= 1e-6 || colors.is_empty() {
+/// vertices that are uniformly near-black across agreeing views (`0.5` confidence at 2 views,
+/// full `0.35 * lift` attenuation at `>= 3` views), preserving genuine dark albedo on
+/// multi-material scenes without introducing hard view-count seams.
+fn apply_mesh_shadow_lift(per_vert: &mut [([u8; 3], VertexShadowMeta)], strength: f64) {
+    if !strength.is_finite() {
         return;
     }
-    let mut y_vals = Vec::with_capacity(colors.len());
-    for (col, m) in colors.iter().zip(meta) {
+    let lift = strength.clamp(0.0, 1.0);
+    if lift <= 1e-6 || per_vert.is_empty() {
+        return;
+    }
+    let mut y_vals = Vec::with_capacity(per_vert.len());
+    for (col, m) in per_vert.iter() {
         if m.view_count == 0 {
             continue;
         }
@@ -244,16 +254,16 @@ fn apply_mesh_shadow_lift(colors: &mut [[u8; 3]], meta: &[VertexShadowMeta], str
         let bl = srgb_to_lin(f64::from(col[2]) / 255.0);
         let y = 0.2126 * rl + 0.7152 * gl + 0.0722 * bl;
         if y > 1e-4 {
-            y_vals.push(y);
+            y_vals.push(y as f32);
         }
     }
     if y_vals.len() < 8 {
         return;
     }
     let k90 = (y_vals.len() - 1) * 90 / 100;
-    let (_, nth, _) = y_vals.select_nth_unstable_by(k90, f64::total_cmp);
-    let y_ref = (*nth).clamp(0.08, 0.95);
-    for (col, m) in colors.iter_mut().zip(meta) {
+    let (_, nth, _) = y_vals.select_nth_unstable_by(k90, f32::total_cmp);
+    let y_ref = f64::from(*nth).clamp(0.08, 0.95);
+    for (col, m) in per_vert.iter_mut() {
         if m.view_count == 0 {
             continue;
         }
@@ -267,22 +277,31 @@ fn apply_mesh_shadow_lift(colors: &mut [[u8; 3]], meta: &[VertexShadowMeta], str
         let u = (y / y_ref).clamp(1e-4, 1.0);
         // Multi-material dark-albedo discrimination: apply full lift when multi-view spread
         // indicates transient cast shadow / grazing occlusion OR for mid-dark recesses (`u >= 0.15`),
-        // while smoothly attenuating to `0.35 * lift` on vertices uniformly near-black across
-        // `>= 3` agreeing views. Because `eff_lift(u)` is non-decreasing in `u`, `y_new(u)` stays
-        // strictly monotonic on `(0, 1]`.
-        let eff_lift = if m.view_count >= 3 {
+        // while smoothly attenuating toward `0.35 * lift` on vertices uniformly near-black across
+        // agreeing views (`0.5` confidence at 2 views, `1.0` at `>= 3` views to avoid seams).
+        // Because `eff_lift(u)` is non-decreasing in `u`, `y_new(u)` stays strictly monotonic on `(0, 1]`.
+        let view_conf = match m.view_count {
+            0..=1 => 0.0,
+            2 => 0.5,
+            _ => 1.0,
+        };
+        let atten = if view_conf > 0.0 {
             let spread_ev = smoothstep(0.04, 0.15, f64::from(m.lum_spread));
             let mid_ev = smoothstep(0.06, 0.15, u);
             let evidence = 1.0 - (1.0 - spread_ev) * (1.0 - mid_ev);
-            lift * (0.35 + 0.65 * evidence)
+            1.0 - 0.65 * view_conf * (1.0 - evidence)
         } else {
-            lift
+            1.0
         };
+        let eff_lift = lift * atten;
         // Smooth shadow-only gamma curve: strongest lift for deeply shadowed surfaces (u << 1),
-        // strictly C^1 continuous and monotonic on (0, 1] with unity gain at y_ref.
+        // strictly C^1 continuous and monotonic on (0, 1] with unity gain at y_ref. Scaling the
+        // gain ceiling by `atten` ensures `view_count == 2` sits smoothly between 1- and 3-view
+        // lift even in deep shadows where the raw gamma curve would saturate `3.6`.
         let gamma = 1.0 - 0.72 * eff_lift * (1.0 - u);
         let y_new = y_ref * u.powf(gamma);
-        let gain = (y_new / y).clamp(1.0, 3.6);
+        let max_gain = 1.0 + 2.6 * atten;
+        let gain = (y_new / y).clamp(1.0, max_gain);
         let max_c = (rl * gain).max(gl * gain).max(bl * gain);
         let eff_gain = if max_c > 1.0 { gain / max_c } else { gain };
         *col = [
@@ -394,16 +413,10 @@ pub fn color_mesh_vertices_with_config<C: CameraModel<f64> + Sync>(
             sample_vertex(vi).0
         });
     }
-    let per_vert: Vec<([u8; 3], VertexShadowMeta)> =
+    let mut per_vert: Vec<([u8; 3], VertexShadowMeta)> =
         moirai::map_collect_index_with::<moirai::Parallel, _, _>(vertices.len(), sample_vertex);
-    let mut colors = Vec::with_capacity(per_vert.len());
-    let mut meta = Vec::with_capacity(per_vert.len());
-    for (c, m) in per_vert {
-        colors.push(c);
-        meta.push(m);
-    }
-    apply_mesh_shadow_lift(&mut colors, &meta, cfg.shadow_lift);
-    colors
+    apply_mesh_shadow_lift(&mut per_vert, cfg.shadow_lift);
+    per_vert.into_iter().map(|(c, _)| c).collect()
 }
 
 /// Color mesh vertices in parallel using `moirai`, strictly gating out back-facing cameras
@@ -510,29 +523,82 @@ mod tests {
         assert!(cast_shadow[0] > cast_shadow[1] && cast_shadow[1] > cast_shadow[2]);
 
         // Monotonicity check across the uniform dark-to-midtone transition (u in (0.01..1.0]).
-        let mut ramp_colors: Vec<[u8; 3]> = vec![[220, 210, 200]; 4];
         let ramp_levels: [u8; 8] = [20, 32, 46, 62, 82, 108, 145, 190];
-        for &v in &ramp_levels {
-            ramp_colors.push([
-                v,
-                (u16::from(v) * 4 / 5) as u8,
-                (u16::from(v) * 3 / 5) as u8,
-            ]);
+        for view_count in [1u16, 2, 4] {
+            let mut ramp_verts: Vec<([u8; 3], VertexShadowMeta)> = vec![
+                (
+                    [220, 210, 200],
+                    VertexShadowMeta {
+                        view_count,
+                        lum_spread: 0.0,
+                    },
+                );
+                4
+            ];
+            for &v in &ramp_levels {
+                ramp_verts.push((
+                    [
+                        v,
+                        (u16::from(v) * 4 / 5) as u8,
+                        (u16::from(v) * 3 / 5) as u8,
+                    ],
+                    VertexShadowMeta {
+                        view_count,
+                        lum_spread: 0.0,
+                    },
+                ));
+            }
+            apply_mesh_shadow_lift(&mut ramp_verts, 0.72);
+            let ramp_lums: Vec<f64> = ramp_verts[4..].iter().map(|&(c, _)| lum(c)).collect();
+            for w in ramp_lums.windows(2) {
+                assert!(
+                    w[1] >= w[0],
+                    "shadow lift violated luminance monotonicity (view_count={view_count}): {ramp_lums:?}"
+                );
+            }
         }
-        let ramp_meta = vec![
-            VertexShadowMeta {
-                view_count: 4,
-                lum_spread: 0.0,
-            };
-            ramp_colors.len()
-        ];
-        apply_mesh_shadow_lift(&mut ramp_colors, &ramp_meta, 0.72);
-        let ramp_lums: Vec<f64> = ramp_colors[4..].iter().map(|&c| lum(c)).collect();
-        for w in ramp_lums.windows(2) {
-            assert!(
-                w[1] >= w[0],
-                "shadow lift violated luminance monotonicity on uniform albedo ramp: {ramp_lums:?}"
+    }
+
+    #[test]
+    fn shadow_lift_view_count_progression_and_nan_safety() {
+        let lum = |c: [u8; 3]| -> f64 {
+            0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2])
+        };
+        // Smooth view-count progression on uniform dark albedo (1 -> 2 -> 3 views) avoids hard 2->3 cliff,
+        // and non-finite strength is a safe no-op.
+        let mut vc_verts: Vec<([u8; 3], VertexShadowMeta)> = vec![
+            (
+                [210, 200, 190],
+                VertexShadowMeta {
+                    view_count: 4,
+                    lum_spread: 0.0,
+                },
             );
+            6
+        ];
+        for vc in [1u16, 2, 3, 4] {
+            vc_verts.push((
+                [36, 30, 24],
+                VertexShadowMeta {
+                    view_count: vc,
+                    lum_spread: 0.0,
+                },
+            ));
         }
+        let before_nan: Vec<[u8; 3]> = vc_verts.iter().map(|(c, _)| *c).collect();
+        apply_mesh_shadow_lift(&mut vc_verts, f64::NAN);
+        assert_eq!(
+            vc_verts.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+            before_nan
+        );
+        apply_mesh_shadow_lift(&mut vc_verts, 0.72);
+        let l1 = lum(vc_verts[6].0);
+        let l2 = lum(vc_verts[7].0);
+        let l3 = lum(vc_verts[8].0);
+        let l4 = lum(vc_verts[9].0);
+        assert!(
+            l1 > l2 && l2 > l3 && (l3 - l4).abs() < 1e-6,
+            "expected smooth view_count progression l1 > l2 > l3 == l4, got ({l1:.1}, {l2:.1}, {l3:.1}, {l4:.1})"
+        );
     }
 }
