@@ -10,6 +10,7 @@ use athena_core::{
     RelativeTolerance,
 };
 use athena_leto::{BorrowedDenseOperator, LetoBackend, LetoBackendError};
+use core::cell::RefCell;
 use core::marker::PhantomData;
 use leto::{Array1, Array2, FixedMatrix, FixedVector, Vector2, Vector3};
 use leto_ops::application::sparse::{CooMatrix, CsrMatrix, OrderingStrategy, SparseLuSolver};
@@ -139,10 +140,12 @@ impl Default for IterativePcg {
 }
 
 /// Zero-copy symmetrically Jacobi-scaled CSR operator `D^{-1/2} S D^{-1/2}` delegating `SpMV`
-/// to Atlas SSOT `leto_ops::spmv_into` (eliminates `O(nnz)` matrix clones inside `IterativePcg`).
+/// to Atlas SSOT `leto_ops::spmv_into` with a reusable scratch vector (zero per-CG-iteration
+/// heap allocations or matrix clones inside `IterativePcg`).
 struct ScaledCsrOperator<'a> {
     csr: &'a CsrMatrix<f64>,
     inv_sqrt_d: &'a [f64],
+    scratch: RefCell<Array1<f64>>,
 }
 
 impl LinearOperator<LetoBackend<f64>> for ScaledCsrOperator<'_> {
@@ -163,12 +166,13 @@ impl LinearOperator<LetoBackend<f64>> for ScaledCsrOperator<'_> {
         let out_slice = output
             .as_mut_slice()
             .ok_or(LetoBackendError::NonContiguousVector)?;
-        let n = self.inv_sqrt_d.len();
-        let mut scaled_in = vec![0.0_f64; n];
-        for i in 0..n {
-            scaled_in[i] = in_slice[i] * self.inv_sqrt_d[i];
+        let mut x_arr = self.scratch.borrow_mut();
+        let x_slice = x_arr
+            .as_slice_mut()
+            .ok_or(LetoBackendError::NonContiguousVector)?;
+        for ((dst, &inp), &sd) in x_slice.iter_mut().zip(in_slice).zip(self.inv_sqrt_d) {
+            *dst = inp * sd;
         }
-        let x_arr = Array1::from_vec(n, scaled_in)?;
         spmv_into(self.csr, &x_arr.view(), out_slice)?;
         for (out, &sd) in out_slice.iter_mut().zip(self.inv_sqrt_d.iter()) {
             *out *= sd;
@@ -236,9 +240,11 @@ impl SchurSolver for IterativePcg {
         let b_scaled: Vec<f64> = (0..dim).map(|i| inv_sqrt_d[i] * rhs[i]).collect();
 
         let backend = LetoBackend::<f64>::default();
+        let scratch = Array1::from_vec(dim, vec![0.0_f64; dim]).ok()?;
         let op = ScaledCsrOperator {
             csr,
             inv_sqrt_d: &inv_sqrt_d,
+            scratch: RefCell::new(scratch),
         };
         let b = Array1::from_vec(dim, b_scaled).ok()?;
         let mut x = Array1::from_vec(dim, vec![0.0_f64; dim]).ok()?;
@@ -588,79 +594,6 @@ impl BlockCsrSchur {
     }
 
     #[inline]
-    fn block_pos(&self, ci: usize, cj: usize) -> usize {
-        if !self.blk_lut.is_empty() {
-            return self.blk_lut[ci * self.n_cams + cj] as usize;
-        }
-        let row = &self.blk_cols[self.blk_row_ptr[ci]..self.blk_row_ptr[ci + 1]];
-        row.binary_search(&cj).unwrap_or(0)
-    }
-
-    #[inline]
-    fn add_cam_block(
-        &self,
-        vals: &mut [f64],
-        ci: usize,
-        cj: usize,
-        blk: &FixedMatrix<f64, 6, 6>,
-        sign: f64,
-    ) {
-        let rp = self.csr.row_ptr();
-        let pos = self.block_pos(ci, cj);
-        let col_off = pos * 6;
-        for a in 0..6 {
-            let base = rp[ci * 6 + a] + col_off;
-            for b in 0..6 {
-                vals[base + b] += sign * blk[(a, b)];
-            }
-        }
-    }
-
-    #[inline]
-    fn add_cam_pair_sym(
-        &self,
-        vals: &mut [f64],
-        ci: usize,
-        cj: usize,
-        blk: &FixedMatrix<f64, 6, 6>,
-        sign: f64,
-    ) {
-        let rp = self.csr.row_ptr();
-        let pos_ij = self.block_pos(ci, cj) * 6;
-        let pos_ji = self.block_pos(cj, ci) * 6;
-        for a in 0..6 {
-            let base_ij = rp[ci * 6 + a] + pos_ij;
-            for b in 0..6 {
-                let v = sign * blk[(a, b)];
-                vals[base_ij + b] += v;
-                vals[rp[cj * 6 + b] + pos_ji + a] += v;
-            }
-        }
-    }
-
-    #[inline]
-    fn add_cam_intr_sym(&self, vals: &mut [f64], ci: usize, a: usize, intr_b: usize, delta: f64) {
-        let rp = self.csr.row_ptr();
-        let cam_nnz = (self.blk_row_ptr[ci + 1] - self.blk_row_ptr[ci]) * 6;
-        let rank_b = self.active_intr_rank[intr_b];
-        vals[rp[ci * 6 + a] + cam_nnz + rank_b] += delta;
-        let rank_c = self.free_cam_rank[ci];
-        vals[rp[self.intr_off + intr_b] + rank_c * 6 + a] += delta;
-    }
-
-    #[inline]
-    fn add_intr_sym(&self, vals: &mut [f64], a: usize, b: usize, delta: f64) {
-        let rp = self.csr.row_ptr();
-        let off = self.n_free_cams * 6;
-        let ra = self.active_intr_rank[a];
-        let rb = self.active_intr_rank[b];
-        vals[rp[self.intr_off + a] + off + rb] += delta;
-        if a != b {
-            vals[rp[self.intr_off + b] + off + ra] += delta;
-        }
-    }
-
-    #[inline]
     fn apply_damping_and_fixed(&mut self, spec: &DampingSpec<'_>, rhs: &mut [f64]) {
         let (vals, _, rp) = self.csr.as_parts_mut();
         for (ci, &is_fixed) in spec.fixed_cameras.iter().enumerate() {
@@ -690,6 +623,185 @@ impl BlockCsrSchur {
             } else {
                 vals[rp[idx]] = 1.0;
                 rhs[idx] = 0.0;
+            }
+        }
+    }
+}
+
+/// Borrowed immutable sparsity layout of a [`ReducedSchur`], decoupled from its mutable values
+/// slice so single-chunk assembly writes directly into `ReducedSchur` with zero shadow buffer.
+#[derive(Clone, Copy)]
+enum ReducedSchurLayout<'a> {
+    Dense {
+        dim: usize,
+    },
+    Sparse {
+        n_cams: usize,
+        intr_off: usize,
+        blk_row_ptr: &'a [usize],
+        blk_cols: &'a [usize],
+        blk_lut: &'a [u32],
+        free_cam_rank: &'a [usize],
+        n_free_cams: usize,
+        active_intr_rank: &'a [usize; 9],
+        row_ptr: &'a [usize],
+    },
+}
+
+impl ReducedSchurLayout<'_> {
+    #[inline]
+    fn sparse_block_pos(
+        n_cams: usize,
+        blk_row_ptr: &[usize],
+        blk_cols: &[usize],
+        blk_lut: &[u32],
+        ci: usize,
+        cj: usize,
+    ) -> usize {
+        if !blk_lut.is_empty() {
+            return blk_lut[ci * n_cams + cj] as usize;
+        }
+        let row = &blk_cols[blk_row_ptr[ci]..blk_row_ptr[ci + 1]];
+        row.binary_search(&cj).unwrap_or(0)
+    }
+
+    #[inline]
+    fn add_cam_block(
+        self,
+        vals: &mut [f64],
+        ci: usize,
+        cj: usize,
+        blk: &FixedMatrix<f64, 6, 6>,
+        sign: f64,
+    ) {
+        match self {
+            Self::Dense { dim } => {
+                for a in 0..6 {
+                    let row = (ci * 6 + a) * dim + cj * 6;
+                    for b in 0..6 {
+                        vals[row + b] += sign * blk[(a, b)];
+                    }
+                }
+            }
+            Self::Sparse {
+                n_cams,
+                blk_row_ptr,
+                blk_cols,
+                blk_lut,
+                row_ptr,
+                ..
+            } => {
+                let col_off =
+                    Self::sparse_block_pos(n_cams, blk_row_ptr, blk_cols, blk_lut, ci, cj) * 6;
+                for a in 0..6 {
+                    let base = row_ptr[ci * 6 + a] + col_off;
+                    for b in 0..6 {
+                        vals[base + b] += sign * blk[(a, b)];
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn add_cam_pair_sym(
+        self,
+        vals: &mut [f64],
+        ci: usize,
+        cj: usize,
+        blk: &FixedMatrix<f64, 6, 6>,
+        sign: f64,
+    ) {
+        match self {
+            Self::Dense { dim } => {
+                for a in 0..6 {
+                    let row_ij = (ci * 6 + a) * dim + cj * 6;
+                    for b in 0..6 {
+                        let v = sign * blk[(a, b)];
+                        vals[row_ij + b] += v;
+                        vals[(cj * 6 + b) * dim + (ci * 6 + a)] += v;
+                    }
+                }
+            }
+            Self::Sparse {
+                n_cams,
+                blk_row_ptr,
+                blk_cols,
+                blk_lut,
+                row_ptr,
+                ..
+            } => {
+                let pos_ij =
+                    Self::sparse_block_pos(n_cams, blk_row_ptr, blk_cols, blk_lut, ci, cj) * 6;
+                let pos_ji =
+                    Self::sparse_block_pos(n_cams, blk_row_ptr, blk_cols, blk_lut, cj, ci) * 6;
+                for a in 0..6 {
+                    let base_ij = row_ptr[ci * 6 + a] + pos_ij;
+                    for b in 0..6 {
+                        let v = sign * blk[(a, b)];
+                        vals[base_ij + b] += v;
+                        vals[row_ptr[cj * 6 + b] + pos_ji + a] += v;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn add_cam_intr_sym(
+        self,
+        vals: &mut [f64],
+        ci: usize,
+        a: usize,
+        intr_off: usize,
+        intr_b: usize,
+        delta: f64,
+    ) {
+        match self {
+            Self::Dense { dim } => {
+                vals[(ci * 6 + a) * dim + (intr_off + intr_b)] += delta;
+                vals[(intr_off + intr_b) * dim + (ci * 6 + a)] += delta;
+            }
+            Self::Sparse {
+                intr_off: s_intr_off,
+                blk_row_ptr,
+                free_cam_rank,
+                active_intr_rank,
+                row_ptr,
+                ..
+            } => {
+                let cam_nnz = (blk_row_ptr[ci + 1] - blk_row_ptr[ci]) * 6;
+                let rank_b = active_intr_rank[intr_b];
+                vals[row_ptr[ci * 6 + a] + cam_nnz + rank_b] += delta;
+                let rank_c = free_cam_rank[ci];
+                vals[row_ptr[s_intr_off + intr_b] + rank_c * 6 + a] += delta;
+            }
+        }
+    }
+
+    #[inline]
+    fn add_intr_sym(self, vals: &mut [f64], intr_off: usize, a: usize, b: usize, delta: f64) {
+        match self {
+            Self::Dense { dim } => {
+                vals[(intr_off + a) * dim + (intr_off + b)] += delta;
+                if a != b {
+                    vals[(intr_off + b) * dim + (intr_off + a)] += delta;
+                }
+            }
+            Self::Sparse {
+                intr_off: s_intr_off,
+                n_free_cams,
+                active_intr_rank,
+                row_ptr,
+                ..
+            } => {
+                let off = n_free_cams * 6;
+                let ra = active_intr_rank[a];
+                let rb = active_intr_rank[b];
+                vals[row_ptr[s_intr_off + a] + off + rb] += delta;
+                if a != b {
+                    vals[row_ptr[s_intr_off + b] + off + ra] += delta;
+                }
             }
         }
     }
@@ -759,84 +871,43 @@ impl ReducedSchur {
     }
 
     #[inline]
-    fn add_cam_block(
-        &self,
-        vals: &mut [f64],
-        ci: usize,
-        cj: usize,
-        blk: &FixedMatrix<f64, 6, 6>,
-        sign: f64,
-    ) {
+    fn layout(&self) -> ReducedSchurLayout<'_> {
         match self {
-            Self::Dense { dim, .. } => {
-                let d = *dim;
-                for a in 0..6 {
-                    let row = (ci * 6 + a) * d + cj * 6;
-                    for b in 0..6 {
-                        vals[row + b] += sign * blk[(a, b)];
-                    }
-                }
-            }
-            Self::Sparse(s) => s.add_cam_block(vals, ci, cj, blk, sign),
+            Self::Dense { dim, .. } => ReducedSchurLayout::Dense { dim: *dim },
+            Self::Sparse(s) => ReducedSchurLayout::Sparse {
+                n_cams: s.n_cams,
+                intr_off: s.intr_off,
+                blk_row_ptr: &s.blk_row_ptr,
+                blk_cols: &s.blk_cols,
+                blk_lut: &s.blk_lut,
+                free_cam_rank: &s.free_cam_rank,
+                n_free_cams: s.n_free_cams,
+                active_intr_rank: &s.active_intr_rank,
+                row_ptr: s.csr.row_ptr(),
+            },
         }
     }
 
     #[inline]
-    fn add_cam_pair_sym(
-        &self,
-        vals: &mut [f64],
-        ci: usize,
-        cj: usize,
-        blk: &FixedMatrix<f64, 6, 6>,
-        sign: f64,
-    ) {
+    fn split_layout_and_values_mut(&mut self) -> (ReducedSchurLayout<'_>, &mut [f64]) {
         match self {
-            Self::Dense { dim, .. } => {
-                let d = *dim;
-                for a in 0..6 {
-                    let row_ij = (ci * 6 + a) * d + cj * 6;
-                    for b in 0..6 {
-                        let v = sign * blk[(a, b)];
-                        vals[row_ij + b] += v;
-                        vals[(cj * 6 + b) * d + (ci * 6 + a)] += v;
-                    }
-                }
+            Self::Dense { dim, vals } => (ReducedSchurLayout::Dense { dim: *dim }, vals),
+            Self::Sparse(s) => {
+                let s = &mut **s;
+                let (vals, _, row_ptr) = s.csr.as_parts_mut();
+                let layout = ReducedSchurLayout::Sparse {
+                    n_cams: s.n_cams,
+                    intr_off: s.intr_off,
+                    blk_row_ptr: &s.blk_row_ptr,
+                    blk_cols: &s.blk_cols,
+                    blk_lut: &s.blk_lut,
+                    free_cam_rank: &s.free_cam_rank,
+                    n_free_cams: s.n_free_cams,
+                    active_intr_rank: &s.active_intr_rank,
+                    row_ptr,
+                };
+                (layout, vals)
             }
-            Self::Sparse(s) => s.add_cam_pair_sym(vals, ci, cj, blk, sign),
-        }
-    }
-
-    #[inline]
-    fn add_cam_intr_sym(
-        &self,
-        vals: &mut [f64],
-        ci: usize,
-        a: usize,
-        intr_off: usize,
-        intr_b: usize,
-        delta: f64,
-    ) {
-        match self {
-            Self::Dense { dim, .. } => {
-                let d = *dim;
-                vals[(ci * 6 + a) * d + (intr_off + intr_b)] += delta;
-                vals[(intr_off + intr_b) * d + (ci * 6 + a)] += delta;
-            }
-            Self::Sparse(s) => s.add_cam_intr_sym(vals, ci, a, intr_b, delta),
-        }
-    }
-
-    #[inline]
-    fn add_intr_sym(&self, vals: &mut [f64], intr_off: usize, a: usize, b: usize, delta: f64) {
-        match self {
-            Self::Dense { dim, .. } => {
-                let d = *dim;
-                vals[(intr_off + a) * d + (intr_off + b)] += delta;
-                if a != b {
-                    vals[(intr_off + b) * d + (intr_off + a)] += delta;
-                }
-            }
-            Self::Sparse(s) => s.add_intr_sym(vals, a, b, delta),
         }
     }
 
@@ -909,7 +980,7 @@ struct PoseChunkInputs<'a, C, L> {
     points: &'a [Vector3<f64>],
     fixed_cameras: &'a [bool],
     pt_csr: &'a PointObsCsr,
-    reduced: &'a ReducedSchur,
+    layout: ReducedSchurLayout<'a>,
     loss: L,
     lambda: f64,
 }
@@ -922,7 +993,7 @@ struct SharedChunkInputs<'a, C, L> {
     optimize_param: &'a [bool],
     intr_off: usize,
     pt_csr: &'a PointObsCsr,
-    reduced: &'a ReducedSchur,
+    layout: ReducedSchurLayout<'a>,
     loss: L,
     lambda: f64,
 }
@@ -1218,7 +1289,7 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 for a in 0..6 {
                     out.u_diag[c_off + a] += u_blk[(a, a)];
                 }
-                inp.reduced
+                inp.layout
                     .add_cam_block(out.vals, o.camera_idx, o.camera_idx, &u_blk, 1.0);
                 let gc_blk = jt_c * (r * wt);
                 for a in 0..6 {
@@ -1257,9 +1328,9 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 for &(cj, wj) in &out.w_tmp[ii..] {
                     let s_blk = wi_vi * wj.transpose();
                     if ci == cj {
-                        inp.reduced.add_cam_block(out.vals, ci, cj, &s_blk, -1.0);
+                        inp.layout.add_cam_block(out.vals, ci, cj, &s_blk, -1.0);
                     } else {
-                        inp.reduced.add_cam_pair_sym(out.vals, ci, cj, &s_blk, -1.0);
+                        inp.layout.add_cam_pair_sym(out.vals, ci, cj, &s_blk, -1.0);
                     }
                 }
             }
@@ -1323,27 +1394,24 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
             let poses_ref: &[CameraPose] = poses;
             let pts_ref: &[Vector3<f64>] = points;
 
-            let inp = PoseChunkInputs {
-                cams,
-                poses: poses_ref,
-                points: pts_ref,
-                fixed_cameras,
-                pt_csr: &pt_csr,
-                reduced: &reduced,
-                loss,
-                lambda,
-            };
             if actual_chunks == 1 {
+                // Split borrow: assemble directly into `reduced`'s value buffer with zero shadow copy.
+                let (layout, vals) = reduced.split_layout_and_values_mut();
+                let inp = PoseChunkInputs {
+                    cams,
+                    poses: poses_ref,
+                    points: pts_ref,
+                    fixed_cameras,
+                    pt_csr: &pt_csr,
+                    layout,
+                    loss,
+                    lambda,
+                };
                 let c0 = &mut chunks[0];
-                // Split borrow: assemble directly into `reduced`'s value buffer when single-chunk.
-                let mut tmp_vals = core::mem::take(&mut c0.vals);
-                if tmp_vals.len() != val_len {
-                    tmp_vals.resize(val_len, 0.0);
-                }
                 let mut out = ChunkOutputs {
                     p_start: c0.p_start,
                     p_end: c0.p_end,
-                    vals: &mut tmp_vals,
+                    vals,
                     u_diag: &mut u_diag,
                     rhs: &mut rhs,
                     pt_inv_gp: &mut c0.pt_inv_gp,
@@ -1352,9 +1420,17 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 if let Err(msg) = Self::assemble_pose_chunk(&inp, &mut out) {
                     return Err(TheiaError::Numerical(msg));
                 }
-                reduced.values_mut().copy_from_slice(&tmp_vals);
-                c0.vals = tmp_vals;
             } else {
+                let inp = PoseChunkInputs {
+                    cams,
+                    poses: poses_ref,
+                    points: pts_ref,
+                    fixed_cameras,
+                    pt_csr: &pt_csr,
+                    layout: reduced.layout(),
+                    loss,
+                    lambda,
+                };
                 moirai::for_each_chunk_mut_enumerated_with::<moirai::Parallel, _, _>(
                     &mut chunks,
                     1,
@@ -1536,7 +1612,7 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 if a == b {
                     out.u_diag[inp.intr_off + a] += val;
                 }
-                inp.reduced.add_intr_sym(out.vals, inp.intr_off, a, b, val);
+                inp.layout.add_intr_sym(out.vals, inp.intr_off, a, b, val);
             }
             for col in 0..3 {
                 pt_acc.2[a * 3 + col] += (ja0 * j_pt[(0, col)] + ja1 * j_pt[(1, col)]) * wt;
@@ -1560,7 +1636,7 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
         for a in 0..6 {
             out.u_diag[c_off + a] += u_blk[(a, a)];
         }
-        inp.reduced
+        inp.layout
             .add_cam_block(out.vals, o.camera_idx, o.camera_idx, &u_blk, 1.0);
         for a in 0..6 {
             for b in 0..n_p {
@@ -1568,7 +1644,7 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                     continue;
                 }
                 let val = (j_cam[(0, a)] * jk_raw[b] + j_cam[(1, a)] * jk_raw[n_p + b]) * wt;
-                inp.reduced
+                inp.layout
                     .add_cam_intr_sym(out.vals, o.camera_idx, a, inp.intr_off, b, val);
             }
         }
@@ -1616,7 +1692,7 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 let val = wk_vi[a * 3] * wi_k[b * 3]
                     + wk_vi[a * 3 + 1] * wi_k[b * 3 + 1]
                     + wk_vi[a * 3 + 2] * wi_k[b * 3 + 2];
-                inp.reduced.add_intr_sym(out.vals, inp.intr_off, a, b, -val);
+                inp.layout.add_intr_sym(out.vals, inp.intr_off, a, b, -val);
             }
         }
 
@@ -1634,16 +1710,16 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                     let val = wi_vi[(a, 0)] * wi_k[b * 3]
                         + wi_vi[(a, 1)] * wi_k[b * 3 + 1]
                         + wi_vi[(a, 2)] * wi_k[b * 3 + 2];
-                    inp.reduced
+                    inp.layout
                         .add_cam_intr_sym(out.vals, ci, a, inp.intr_off, b, -val);
                 }
             }
             for &(cj, wj) in &out.w_tmp[ii..] {
                 let s_blk = wi_vi * wj.transpose();
                 if ci == cj {
-                    inp.reduced.add_cam_block(out.vals, ci, cj, &s_blk, -1.0);
+                    inp.layout.add_cam_block(out.vals, ci, cj, &s_blk, -1.0);
                 } else {
-                    inp.reduced.add_cam_pair_sym(out.vals, ci, cj, &s_blk, -1.0);
+                    inp.layout.add_cam_pair_sym(out.vals, ci, cj, &s_blk, -1.0);
                 }
             }
         }
@@ -1785,28 +1861,25 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
             let pts_ref: &[Vector3<f64>] = points;
             let cam_val = *cam;
 
-            let inp = SharedChunkInputs {
-                cam: &cam_val,
-                poses: poses_ref,
-                points: pts_ref,
-                fixed_cameras,
-                optimize_param,
-                intr_off,
-                pt_csr: &pt_csr,
-                reduced: &reduced,
-                loss,
-                lambda,
-            };
             if actual_chunks == 1 {
+                let (layout, vals) = reduced.split_layout_and_values_mut();
+                let inp = SharedChunkInputs {
+                    cam: &cam_val,
+                    poses: poses_ref,
+                    points: pts_ref,
+                    fixed_cameras,
+                    optimize_param,
+                    intr_off,
+                    pt_csr: &pt_csr,
+                    layout,
+                    loss,
+                    lambda,
+                };
                 let c0 = &mut chunks[0];
-                let mut tmp_vals = core::mem::take(&mut c0.vals);
-                if tmp_vals.len() != val_len {
-                    tmp_vals.resize(val_len, 0.0);
-                }
                 let mut out = ChunkOutputs {
                     p_start: c0.p_start,
                     p_end: c0.p_end,
-                    vals: &mut tmp_vals,
+                    vals,
                     u_diag: &mut u_diag,
                     rhs: &mut rhs,
                     pt_inv_gp: &mut c0.pt_inv_gp,
@@ -1815,9 +1888,19 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 if let Err(msg) = Self::assemble_shared_intrinsics_chunk(&inp, &mut out) {
                     return Err(TheiaError::Numerical(msg));
                 }
-                reduced.values_mut().copy_from_slice(&tmp_vals);
-                c0.vals = tmp_vals;
             } else {
+                let inp = SharedChunkInputs {
+                    cam: &cam_val,
+                    poses: poses_ref,
+                    points: pts_ref,
+                    fixed_cameras,
+                    optimize_param,
+                    intr_off,
+                    pt_csr: &pt_csr,
+                    layout: reduced.layout(),
+                    loss,
+                    lambda,
+                };
                 moirai::for_each_chunk_mut_enumerated_with::<moirai::Parallel, _, _>(
                     &mut chunks,
                     1,
@@ -2388,5 +2471,74 @@ mod tests {
             "IterativePcg rms={}",
             rep_pcg.final_rms_px
         );
+    }
+
+    #[test]
+    fn single_chunk_direct_assembly_and_reused_scaled_csr_operator_scratch() {
+        // 1. Verify single-chunk ChunkScratch keeps `vals` empty (0 bytes) and split-borrow writes
+        // directly into ReducedSchur's value buffer.
+        let obs = vec![
+            BaObservation {
+                camera_idx: 0,
+                point_idx: 0,
+                uv: Vector2::new(100.0, 100.0),
+            },
+            BaObservation {
+                camera_idx: 1,
+                point_idx: 0,
+                uv: Vector2::new(120.0, 100.0),
+            },
+        ];
+        let pt_csr = PointObsCsr::build(1, &obs).unwrap();
+        let fixed = [true, false];
+        let mut reduced = ReducedSchur::new::<SparseLu>(2, &fixed, 0, &[], &pt_csr).unwrap();
+        let chunks = ChunkScratch::build_all(1, 1, reduced.val_len(), reduced.dim()).unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].vals.is_empty());
+        assert_eq!(chunks[0].vals.capacity(), 0);
+        {
+            let (layout, vals) = reduced.split_layout_and_values_mut();
+            let blk = FixedMatrix::<f64, 6, 6>::identity();
+            layout.add_cam_block(vals, 1, 1, &blk, 2.5);
+        }
+        assert_eq!(
+            reduced
+                .values_mut()
+                .iter()
+                .filter(|&&v| (v - 2.5).abs() < 1e-12)
+                .count(),
+            6
+        );
+
+        // 2. Verify ScaledCsrOperator reuses its internal scratch cleanly across consecutive applies.
+        let mut coo = CooMatrix::<f64>::new(2, 2);
+        coo.push(0, 0, 4.0);
+        coo.push(0, 1, 1.0);
+        coo.push(1, 0, 1.0);
+        coo.push(1, 1, 9.0);
+        let csr = coo.to_csr();
+        let inv_sqrt_d = [0.5_f64, 1.0 / 3.0];
+        let op = ScaledCsrOperator {
+            csr: &csr,
+            inv_sqrt_d: &inv_sqrt_d,
+            scratch: RefCell::new(Array1::from_vec(2, vec![0.0_f64; 2]).unwrap()),
+        };
+        let backend = LetoBackend::<f64>::default();
+        for (inp, expected) in [
+            ([2.0_f64, 3.0], [2.5, 10.0 / 3.0]),
+            ([-4.0, 6.0], [-3.0, 16.0 / 3.0]),
+        ] {
+            let x = Array1::from_vec(2, inp.to_vec()).unwrap();
+            let mut y = Array1::from_vec(2, vec![0.0_f64; 2]).unwrap();
+            op.apply(&backend, x.view(), y.view_mut()).unwrap();
+            for i in 0..2 {
+                assert!(
+                    (y[i] - expected[i]).abs() < 1e-12,
+                    "idx={i}: got {}, expected {}",
+                    y[i],
+                    expected[i]
+                );
+            }
+        }
     }
 }
