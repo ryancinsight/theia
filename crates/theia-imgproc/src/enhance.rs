@@ -224,8 +224,18 @@ fn retinex_quantile_bounds(
             hist[b] += 1;
         }
     }
-    let lo_target = (fg_count as f32 * cfg.low_clip.clamp(0.0, 0.25)) as u32;
-    let hi_target = (fg_count as f32 * (1.0 - cfg.high_clip.clamp(0.0, 0.25))) as u32;
+    let low_clip = if cfg.low_clip.is_finite() {
+        cfg.low_clip.clamp(0.0, 0.25)
+    } else {
+        0.0
+    };
+    let high_clip = if cfg.high_clip.is_finite() {
+        cfg.high_clip.clamp(0.0, 0.25)
+    } else {
+        0.0
+    };
+    let lo_target = (fg_count as f32 * low_clip) as u32;
+    let hi_target = (fg_count as f32 * (1.0 - high_clip)) as u32;
     let mut cum = 0u32;
     let mut lo_bin = 0usize;
     let mut hi_bin = 1023usize;
@@ -258,7 +268,11 @@ fn retinex_msr_raw_into(
     if n == 0 {
         return;
     }
-    let blend = cfg.blend.clamp(0.0, 1.0);
+    let blend = if cfg.blend.is_finite() {
+        cfg.blend.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if blend <= 1e-6 {
         out_raw[..n].copy_from_slice(&src_raw[..n]);
         return;
@@ -559,16 +573,37 @@ impl Default for ShadowEnhanceParams {
     }
 }
 
+impl ShadowEnhanceParams {
+    /// Identity enhancement parameters (no-op shadow gamma, zero CLAHE/Retinex blend).
+    #[must_use]
+    pub const fn identity(grid_x: u32, grid_y: u32, bg_floor: u8) -> Self {
+        Self {
+            clip_limit: 1.0,
+            shadow_gamma: 1.0,
+            clahe_blend: 0.0,
+            retinex_blend: 0.0,
+            grid_x,
+            grid_y,
+            bg_floor,
+        }
+    }
+}
+
 fn build_shadow_gamma_lut(shadow_gamma: f32, bg_floor: u8) -> [u8; 256] {
-    let g = shadow_gamma.clamp(0.35, 1.5);
+    let g = if shadow_gamma.is_finite() {
+        shadow_gamma.clamp(0.35, 1.5)
+    } else {
+        1.0
+    };
     let ramp = if bg_floor > 0 { 8.0_f32 } else { 0.0_f32 };
     core::array::from_fn(|i| {
         if i < usize::from(bg_floor) {
             return i as u8;
         }
         let x = i as f32 / 255.0;
+        let one_minus_x = 1.0 - x;
         // Shadow-weighted exponent: strongest lift in dark tones (x -> 0), converging to 1.0 at highlights.
-        let eff_gamma = 1.0 + (g - 1.0) * (1.0 - x) * (1.0 - x);
+        let eff_gamma = 1.0 + (g - 1.0) * one_minus_x * one_minus_x;
         let mapped = 255.0 * x.powf(eff_gamma);
         if ramp > 0.0 {
             let blend = ((i - usize::from(bg_floor)) as f32 / ramp).clamp(0.0, 1.0);
@@ -597,8 +632,21 @@ fn apply_shadow_enhance_raw(
         *dst = gamma_lut[usize::from(v)];
     }
 
-    let c_blend = params.clahe_blend.clamp(0.0, 1.0);
-    let r_blend = params.retinex_blend.clamp(0.0, 1.0);
+    let c_blend = if params.clahe_blend.is_finite() {
+        params.clahe_blend.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let r_blend = if params.retinex_blend.is_finite() {
+        params.retinex_blend.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let clip_limit = if params.clip_limit.is_finite() {
+        params.clip_limit.clamp(1.0, 12.0)
+    } else {
+        1.0
+    };
     let has_clahe = c_blend > 1e-4;
     let has_retinex = r_blend > 1e-4;
 
@@ -610,7 +658,7 @@ fn apply_shadow_enhance_raw(
             ClaheSpec {
                 grid_x: params.grid_x.max(1),
                 grid_y: params.grid_y.max(1),
-                clip_limit: params.clip_limit.clamp(1.0, 12.0),
+                clip_limit,
                 bg_floor: params.bg_floor,
             },
             &mut ws.clahe,
@@ -744,6 +792,11 @@ impl Default for ContrastFitnessConfig {
 }
 
 #[inline]
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+#[inline]
 fn hist_entropy(hist: &[u32; 256], tot: usize) -> f64 {
     if tot == 0 {
         return 0.0;
@@ -860,11 +913,11 @@ pub fn contrast_fitness(
         0.0
     };
     let lit_fidelity_mult = 1.0 + 7.0 * (1.0 - shadow_presence);
-    cfg.entropy_weight * h_fg
-        + cfg.edge_weight * mr_edge
-        + cfg.shadow_weight * shadow_presence * (0.5 * h_sh + 0.5 * sh_grad)
-        - cfg.clip_penalty * clip_frac * 10.0
-        - cfg.lit_drift_penalty * lit_fidelity_mult * lit_drift * 10.0
+    finite_or_zero(cfg.entropy_weight) * h_fg
+        + finite_or_zero(cfg.edge_weight) * mr_edge
+        + finite_or_zero(cfg.shadow_weight) * shadow_presence * (0.5 * h_sh + 0.5 * sh_grad)
+        - finite_or_zero(cfg.clip_penalty) * clip_frac * 10.0
+        - finite_or_zero(cfg.lit_drift_penalty) * lit_fidelity_mult * lit_drift * 10.0
 }
 
 /// Result returned by a monomorphized [`ContrastOptimizer`] search.
@@ -1143,14 +1196,10 @@ fn optimize_shadow_params<O: ContrastOptimizer>(
 ) -> AutoEnhanceReport {
     let w = src.width();
     let h = src.height();
+    let identity = ShadowEnhanceParams::identity(grid.0, grid.1, fit_cfg.bg_floor);
     if w < 3 || h < 3 || !src.as_raw().iter().any(|&v| v >= fit_cfg.bg_floor) {
         return AutoEnhanceReport {
-            params: ShadowEnhanceParams {
-                grid_x: grid.0,
-                grid_y: grid.1,
-                bg_floor: fit_cfg.bg_floor,
-                ..ShadowEnhanceParams::default()
-            },
+            params: identity,
             baseline_fitness: 0.0,
             best_fitness: 0.0,
             evaluations: 0,
@@ -1190,6 +1239,14 @@ fn optimize_shadow_params<O: ContrastOptimizer>(
         contrast_fitness(proxy_raw, &cand_raw[..pw * ph], pw, ph, fit_cfg)
     });
     ws.cand_u8 = cand_raw;
+    if !opt.best_fitness.is_finite() || !baseline.is_finite() || opt.best_fitness <= baseline {
+        return AutoEnhanceReport {
+            params: identity,
+            baseline_fitness: baseline,
+            best_fitness: baseline,
+            evaluations: opt.evaluations,
+        };
+    }
     let params = decode_shadow_params(&opt.best_params, grid, fit_cfg.bg_floor);
     AutoEnhanceReport {
         params,
@@ -1224,7 +1281,10 @@ pub fn auto_enhance_contrast_with_workspace<O: ContrastOptimizer>(
     ws: &mut EnhanceWorkspace,
 ) -> (GrayImage, AutoEnhanceReport) {
     let report = optimize_shadow_params(src, optimizer, fit_cfg, (8, 8), seed, ws);
-    if report.best_fitness <= report.baseline_fitness {
+    if !report.best_fitness.is_finite()
+        || !report.baseline_fitness.is_finite()
+        || report.best_fitness <= report.baseline_fitness
+    {
         return (src.clone(), report);
     }
     let out = apply_shadow_enhance_gray(src, report.params, ws);
@@ -1266,7 +1326,10 @@ pub fn auto_enhance_rgb_with_workspace<O: ContrastOptimizer>(
         );
     };
     let report = optimize_shadow_params(&gray, optimizer, fit_cfg, (8, 8), seed, ws);
-    if report.best_fitness <= report.baseline_fitness {
+    if !report.best_fitness.is_finite()
+        || !report.baseline_fitness.is_finite()
+        || report.best_fitness <= report.baseline_fitness
+    {
         return (src.clone(), report);
     }
     let enh_gray = apply_shadow_enhance_gray(&gray, report.params, ws);
@@ -1569,5 +1632,110 @@ mod tests {
             mean_left(&shadowed),
             mean_left(&bat_sh)
         );
+    }
+
+    #[test]
+    fn non_finite_configs_and_identity_fallback_are_consistent() {
+        let img = make_shadowed_image(32, 32);
+        let raw = img.as_raw();
+        let mut ws = EnhanceWorkspace::new();
+
+        // 1. Non-finite weights and degenerate thresholds in contrast_fitness never produce NaN/inf.
+        for cfg in [
+            ContrastFitnessConfig {
+                lit_drift_penalty: f64::NAN,
+                ..ContrastFitnessConfig::default()
+            },
+            ContrastFitnessConfig {
+                lit_drift_penalty: f64::INFINITY,
+                clip_penalty: f64::INFINITY,
+                ..ContrastFitnessConfig::default()
+            },
+            ContrastFitnessConfig {
+                shadow_ceil: 0,
+                bg_floor: 0,
+                ..ContrastFitnessConfig::default()
+            },
+            ContrastFitnessConfig {
+                shadow_ceil: 255,
+                bg_floor: 0,
+                lit_drift_penalty: 0.0,
+                ..ContrastFitnessConfig::default()
+            },
+        ] {
+            let f = contrast_fitness(raw, raw, 32, 32, cfg);
+            assert!(
+                f.is_finite(),
+                "contrast_fitness returned non-finite {f} for {cfg:?}"
+            );
+        }
+
+        // 2. When identity beats all candidates (high lit_drift_penalty on a bright scene),
+        // report.params MUST be exact identity so multi-view callers applying report.params
+        // reproduce the exact identity output returned for view 0.
+        let bright = GrayImage::from_pixel(32, 32, &[180]).expect("valid");
+        let strict_cfg = ContrastFitnessConfig {
+            lit_drift_penalty: 100.0,
+            ..ContrastFitnessConfig::default()
+        };
+        let (out_b, rep_b) = auto_enhance_contrast_with_workspace(
+            &bright,
+            GreyWolfOptimizer::default(),
+            strict_cfg,
+            7,
+            &mut ws,
+        );
+        assert_eq!(out_b.as_raw(), bright.as_raw());
+        assert_eq!(rep_b.params, ShadowEnhanceParams::identity(8, 8, 0));
+        assert!((rep_b.best_fitness - rep_b.baseline_fitness).abs() < 1e-12);
+        let reapplied = apply_shadow_enhance_gray(&bright, rep_b.params, &mut ws);
+        assert_eq!(reapplied.as_raw(), out_b.as_raw());
+
+        // 3. Degenerate <3x3 image early return also reports identity params (not default()).
+        let tiny = GrayImage::from_pixel(2, 2, &[120]).expect("tiny");
+        let (_, rep_tiny) = auto_enhance_contrast_with_workspace(
+            &tiny,
+            BatOptimizer::default(),
+            ContrastFitnessConfig::default(),
+            7,
+            &mut ws,
+        );
+        assert_eq!(rep_tiny.params, ShadowEnhanceParams::identity(8, 8, 0));
+        assert_eq!(rep_tiny.evaluations, 0);
+
+        // 4. Non-finite ShadowEnhanceParams and RetinexConfig never black out the image.
+        let nan_params = ShadowEnhanceParams {
+            clip_limit: f32::NAN,
+            shadow_gamma: f32::NAN,
+            clahe_blend: f32::NAN,
+            retinex_blend: f32::NAN,
+            grid_x: 8,
+            grid_y: 8,
+            bg_floor: 0,
+        };
+        let safe_enh = apply_shadow_enhance_gray(&img, nan_params, &mut ws);
+        assert_eq!(safe_enh.as_raw(), img.as_raw());
+
+        let nan_ret = retinex_msr_gray(
+            &img,
+            RetinexConfig {
+                low_clip: f32::NAN,
+                high_clip: f32::NAN,
+                blend: f32::NAN,
+                ..RetinexConfig::default()
+            },
+        );
+        assert_eq!(nan_ret.as_raw(), img.as_raw());
+
+        // 5. Shadow-gamma LUT is strictly non-decreasing across the full clamp range.
+        for g in [0.35_f32, 0.50, 0.72, 1.0, 1.02, 1.50] {
+            let lut = build_shadow_gamma_lut(g, 0);
+            for w in lut.windows(2) {
+                assert!(
+                    w[1] >= w[0],
+                    "non-monotonic shadow gamma LUT at g={g}: {w:?}"
+                );
+            }
+        }
     }
 }

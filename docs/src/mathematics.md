@@ -89,12 +89,14 @@ $$\underbrace{(U_\lambda - B W_\lambda^{-1} B^\top)}_{S}\,\Delta c = g_c - B W_\
   multi-material chromaticity-preserving linear-light shadow equalization: for
   each observed vertex with $\ge 2$ views, relative luminance spread
   $s = (L_{\max} - L_{\min}) / \max(L_{\max}, 1)$ distinguishes transient cast
-  shadows from genuine dark albedo, smoothly attenuating lift to
-  $L_{\text{eff}} = L \cdot (0.35 + 0.65\,e)$ where
+  shadows from genuine dark albedo, smoothly attenuating lift via
+  $L_{\text{eff}} = L \cdot \big(1 - 0.65\,c_v\,(1 - e)\big)$ where
+  $c_v \in \{0, 0.5, 1\}$ for $v \in \{1, 2, \ge 3\}$ observing views and
   $e = 1 - (1 - \mathrm{smoothstep}_{0.04}^{0.15}(s))(1 - \mathrm{smoothstep}_{0.06}^{0.15}(u))$
-  for vertices uniformly dark across $\ge 3$ agreeing views ($u = Y / Y_{90}$)
-  while preserving full lift on cast shadows/recesses, strict monotonicity in
-  $u$, and exact CIE chromaticity ratios.
+  ($u = Y / Y_{90}$), attenuating uniformly near-black dark albedo to
+  $0.35\,L$ at $\ge 3$ views without hard $2 \to 3$-view seams while preserving
+  full lift on cast shadows/recesses, strict monotonicity in $u$, and exact CIE
+  chromaticity ratios.
 - **Support Plane (`theia_localize::surface`):** fits the centroid and
   covariance of planar footprints using `leto_ops::symmetric_eigen_jacobi`
   (explicitly bypassing `leto#491` on degenerate/isotropic circular point sets).
