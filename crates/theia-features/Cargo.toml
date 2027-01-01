@@ -22,6 +22,7 @@ coeus-core = { workspace = true, optional = true }
 coeus-nn = { workspace = true, optional = true }
 coeus-tensor = { workspace = true, optional = true }
 leto.workspace = true
+moirai.workspace = true
 horae-time.workspace = true
 tyche-core.workspace = true
 

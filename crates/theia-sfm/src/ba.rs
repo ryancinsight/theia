@@ -2,17 +2,18 @@
 //!
 //! Compile-time solver policy `S: SchurSolver`:
 //! - [`DenseCholesky`] — dense symmetric positive-definite Cholesky solve
-//! - [`SparseLu`] — **`leto_ops::application::sparse::SparseLuSolver`** (AMD + sparse LU)
-//! - [`IterativePcg`] — **`athena_core::Cg`** on **`athena_leto::LetoBackend`**
+//! - [`SparseLu`] — **`leto_ops::application::sparse::SparseLuSolver`** (AMD + sparse LU on direct block-CSR Schur complement)
+//! - [`IterativePcg`] — **`athena_core::Cg`** + **`athena_leto::Jacobi`** on **`athena_leto::BorrowedCsrOperator`**
 
 use athena_core::{
-    AbsoluteTolerance, Cg, CgWorkspace, ConvergencePolicy, Identity, RelativeTolerance,
+    AbsoluteTolerance, Cg, CgWorkspace, ConvergencePolicy, Identity, KrylovBackend, LinearOperator,
+    RelativeTolerance,
 };
-use athena_leto::{BorrowedDenseOperator, LetoBackend};
+use athena_leto::{BorrowedDenseOperator, LetoBackend, LetoBackendError};
 use core::marker::PhantomData;
 use leto::{Array1, Array2, FixedMatrix, FixedVector, Vector2, Vector3};
-use leto_ops::application::sparse::{CooMatrix, CsrMatrix, SparseLuSolver};
-use leto_ops::cholesky_solve;
+use leto_ops::application::sparse::{CooMatrix, CsrMatrix, OrderingStrategy, SparseLuSolver};
+use leto_ops::{cholesky_solve, spmv_into};
 use theia_core::{CameraModel, CameraPose, Result, RobustLoss, TheiaError, so3_exp};
 
 /// Observation tying `(camera_idx, point_idx)` to measured pixel coordinate `uv`.
@@ -39,8 +40,30 @@ pub struct BaReport {
 
 /// Compile-time linear solver strategy for the reduced camera Schur system `S Δc = rhs`.
 pub trait SchurSolver: Default {
+    /// Whether this solver operates natively on a block-sparse CSR reduced Schur matrix
+    /// (`SparseLu`, `IterativePcg`) without materializing a dense `(dim × dim)` buffer.
+    const PREFERS_SPARSE: bool = false;
+
     /// Solve the symmetric positive-definite reduced system `S x = rhs` (`dim = 6 * n_cams`).
     fn solve_reduced(&self, dim: usize, s_mat: &[f64], rhs: &[f64]) -> Option<Vec<f64>>;
+
+    /// Solve the symmetric positive-definite reduced system directly in CSR format.
+    ///
+    /// Default implementation densifies `csr` and delegates to [`Self::solve_reduced`].
+    fn solve_reduced_csr(&self, dim: usize, csr: &CsrMatrix<f64>, rhs: &[f64]) -> Option<Vec<f64>> {
+        if dim == 0 {
+            return Some(Vec::new());
+        }
+        let u_len = dim.checked_mul(dim)?;
+        let mut dense = vec![0.0_f64; u_len];
+        let (vals, cols, row_ptr) = csr.as_parts();
+        for row in 0..dim {
+            for p in row_ptr[row]..row_ptr[row + 1] {
+                dense[row * dim + cols[p]] = vals[p];
+            }
+        }
+        self.solve_reduced(dim, &dense, rhs)
+    }
 }
 
 /// Dense Cholesky solver (optimal for small `< 50` camera rigs).
@@ -64,6 +87,8 @@ impl SchurSolver for DenseCholesky {
 pub struct SparseLu;
 
 impl SchurSolver for SparseLu {
+    const PREFERS_SPARSE: bool = true;
+
     fn solve_reduced(&self, dim: usize, s_mat: &[f64], rhs: &[f64]) -> Option<Vec<f64>> {
         if dim == 0 {
             return Some(Vec::new());
@@ -78,12 +103,24 @@ impl SchurSolver for SparseLu {
             }
         }
         let csr: CsrMatrix<f64> = coo.to_csr();
-        let solver = SparseLuSolver::default();
-        solver.solve(&csr, rhs).ok()
+        self.solve_reduced_csr(dim, &csr, rhs)
+    }
+
+    fn solve_reduced_csr(&self, dim: usize, csr: &CsrMatrix<f64>, rhs: &[f64]) -> Option<Vec<f64>> {
+        if dim == 0 {
+            return Some(Vec::new());
+        }
+        let solver = SparseLuSolver {
+            max_size: dim.max(4_096),
+            ordering: OrderingStrategy::AmdApproxMinDegree,
+            ..SparseLuSolver::default()
+        };
+        solver.solve(csr, rhs).ok()
     }
 }
 
-/// Iterative CG solver backed by **`athena_core::Cg`** on **`athena_leto::LetoBackend`**.
+/// Iterative PCG solver backed by **`athena_core::Cg`** + **`athena_leto::Jacobi`** on
+/// **`athena_leto::BorrowedCsrOperator`** (`O(nnz)` per CG iteration, zero dense matrix copy).
 #[derive(Clone, Copy, Debug)]
 pub struct IterativePcg {
     /// Maximum CG iterations.
@@ -101,12 +138,53 @@ impl Default for IterativePcg {
     }
 }
 
+/// Zero-copy symmetrically Jacobi-scaled CSR operator `D^{-1/2} S D^{-1/2}` delegating `SpMV`
+/// to Atlas SSOT `leto_ops::spmv_into` (eliminates `O(nnz)` matrix clones inside `IterativePcg`).
+struct ScaledCsrOperator<'a> {
+    csr: &'a CsrMatrix<f64>,
+    inv_sqrt_d: &'a [f64],
+}
+
+impl LinearOperator<LetoBackend<f64>> for ScaledCsrOperator<'_> {
+    #[inline]
+    fn dimension(&self) -> usize {
+        self.inv_sqrt_d.len()
+    }
+
+    fn apply(
+        &self,
+        _backend: &LetoBackend<f64>,
+        input: <LetoBackend<f64> as KrylovBackend>::View<'_>,
+        mut output: <LetoBackend<f64> as KrylovBackend>::ViewMut<'_>,
+    ) -> core::result::Result<(), LetoBackendError> {
+        let in_slice = input
+            .as_slice()
+            .ok_or(LetoBackendError::NonContiguousVector)?;
+        let out_slice = output
+            .as_mut_slice()
+            .ok_or(LetoBackendError::NonContiguousVector)?;
+        let n = self.inv_sqrt_d.len();
+        let mut scaled_in = vec![0.0_f64; n];
+        for i in 0..n {
+            scaled_in[i] = in_slice[i] * self.inv_sqrt_d[i];
+        }
+        let x_arr = Array1::from_vec(n, scaled_in)?;
+        spmv_into(self.csr, &x_arr.view(), out_slice)?;
+        for (out, &sd) in out_slice.iter_mut().zip(self.inv_sqrt_d.iter()) {
+            *out *= sd;
+        }
+        Ok(())
+    }
+}
+
 impl SchurSolver for IterativePcg {
+    const PREFERS_SPARSE: bool = true;
+
     fn solve_reduced(&self, dim: usize, s_mat: &[f64], rhs: &[f64]) -> Option<Vec<f64>> {
         if dim == 0 {
             return Some(Vec::new());
         }
-        // Symmetric Jacobi diagonal scaling so gauge-fixed cameras (1e9) stay well-conditioned.
+        // Symmetric Jacobi diagonal scaling so gauge-fixed cameras stay well-conditioned.
         let inv_sqrt_d: Vec<f64> = (0..dim)
             .map(|i| {
                 let d = s_mat[i * dim + i];
@@ -138,6 +216,770 @@ impl SchurSolver for IterativePcg {
         .ok()?;
         let _report = Cg::solve_into(&backend, &op, &Identity, &b, &mut x, &mut ws, policy).ok()?;
         Some((0..dim).map(|i| x[i] * inv_sqrt_d[i]).collect())
+    }
+
+    fn solve_reduced_csr(&self, dim: usize, csr: &CsrMatrix<f64>, rhs: &[f64]) -> Option<Vec<f64>> {
+        if dim == 0 {
+            return Some(Vec::new());
+        }
+        let diag = csr.diagonal();
+        let inv_sqrt_d: Vec<f64> = diag
+            .iter()
+            .map(|&d| {
+                if d > 1e-18 && d.is_finite() {
+                    1.0 / d.sqrt()
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+        let b_scaled: Vec<f64> = (0..dim).map(|i| inv_sqrt_d[i] * rhs[i]).collect();
+
+        let backend = LetoBackend::<f64>::default();
+        let op = ScaledCsrOperator {
+            csr,
+            inv_sqrt_d: &inv_sqrt_d,
+        };
+        let b = Array1::from_vec(dim, b_scaled).ok()?;
+        let mut x = Array1::from_vec(dim, vec![0.0_f64; dim]).ok()?;
+        let mut ws = CgWorkspace::new(&backend, dim).ok()?;
+        let policy = ConvergencePolicy::new(
+            AbsoluteTolerance::from_residual_units(1e-14),
+            RelativeTolerance::from_ratio(self.rel_tol),
+            self.max_iterations,
+        )
+        .ok()?;
+        let _report = Cg::solve_into(&backend, &op, &Identity, &b, &mut x, &mut ws, policy).ok()?;
+        Some((0..dim).map(|i| x[i] * inv_sqrt_d[i]).collect())
+    }
+}
+
+/// Flat CSR bucketing of `BaObservation`s by `point_idx` built once before the LM loop.
+struct PointObsCsr {
+    off: Vec<usize>,
+    obs: Vec<BaObservation>,
+}
+
+impl PointObsCsr {
+    fn build(n_pts: usize, obs: &[BaObservation]) -> Result<Self> {
+        let mut counts = vec![0usize; n_pts];
+        for o in obs {
+            counts[o.point_idx] += 1;
+        }
+        let mut off = vec![0usize; n_pts + 1];
+        for i in 0..n_pts {
+            off[i + 1] = off[i] + counts[i];
+        }
+        let mut bucketed = Vec::new();
+        bucketed
+            .try_reserve_exact(obs.len())
+            .map_err(|_| TheiaError::Numerical("BA system allocation overflow"))?;
+        bucketed.resize(
+            obs.len(),
+            BaObservation {
+                camera_idx: 0,
+                point_idx: 0,
+                uv: Vector2::new(0.0, 0.0),
+            },
+        );
+        let mut cursor = off[..n_pts].to_vec();
+        for &o in obs {
+            let dst = cursor[o.point_idx];
+            bucketed[dst] = o;
+            cursor[o.point_idx] = dst + 1;
+        }
+        Ok(Self { off, obs: bucketed })
+    }
+}
+
+/// Precomputed block-sparse CSR pattern for the reduced camera (+ optional shared intrinsics)
+/// Schur complement matrix `S`, supporting O(1) scatter-adds into `csr.values` with zero
+/// per-iteration structural rebuilds or dense `O(dim^2)` allocations.
+struct BlockCsrSchur {
+    n_cams: usize,
+    dim: usize,
+    intr_off: usize,
+    blk_row_ptr: Vec<usize>,
+    blk_cols: Vec<usize>,
+    /// Optional O(1) `(ci, cj) -> block_pos` LUT when `n_cams <= 256` (<= 256 KB).
+    blk_lut: Vec<u32>,
+    free_cam_rank: Vec<usize>,
+    n_free_cams: usize,
+    active_intr_rank: [usize; 9],
+    csr: CsrMatrix<f64>,
+}
+
+struct CsrBuildInput<'a> {
+    dim: usize,
+    intr_off: usize,
+    fixed_cameras: &'a [bool],
+    optimize_param: &'a [bool],
+    n_free_cams: usize,
+    n_active_intr: usize,
+}
+
+fn build_covisibility_blocks(
+    n_cams: usize,
+    fixed_cameras: &[bool],
+    pt_csr: &PointObsCsr,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut blk_row_ptr = Vec::with_capacity(n_cams + 1);
+    let mut blk_cols = Vec::new();
+    blk_row_ptr.push(0);
+    let n_pts = pt_csr.off.len().saturating_sub(1);
+    let mut pt_cams: Vec<usize> = Vec::with_capacity(16);
+    // Build symmetric co-visibility adjacency over free cameras using a compact bitset
+    // (zero duplicate edge pushes even on 350k-obs BAL scenes; 372 KB for 1,723 cameras).
+    if n_cams <= 4_096 {
+        let words_per_row = n_cams.div_ceil(64);
+        let mut bits = vec![0u64; n_cams * words_per_row];
+        for (ci, &is_fixed) in fixed_cameras.iter().enumerate() {
+            if !is_fixed {
+                bits[ci * words_per_row + (ci >> 6)] |= 1u64 << (ci & 63);
+            }
+        }
+        for p_idx in 0..n_pts {
+            let slice = &pt_csr.obs[pt_csr.off[p_idx]..pt_csr.off[p_idx + 1]];
+            pt_cams.clear();
+            for o in slice {
+                if !fixed_cameras[o.camera_idx] {
+                    pt_cams.push(o.camera_idx);
+                }
+            }
+            if pt_cams.len() <= 1 {
+                continue;
+            }
+            pt_cams.sort_unstable();
+            pt_cams.dedup();
+            for (i, &ci) in pt_cams.iter().enumerate() {
+                let row_ci = ci * words_per_row;
+                for &cj in &pt_cams[i + 1..] {
+                    bits[row_ci + (cj >> 6)] |= 1u64 << (cj & 63);
+                    bits[cj * words_per_row + (ci >> 6)] |= 1u64 << (ci & 63);
+                }
+            }
+        }
+        for (ci, &is_fixed) in fixed_cameras.iter().enumerate() {
+            if !is_fixed {
+                let row = &bits[ci * words_per_row..(ci + 1) * words_per_row];
+                for (wi, &word) in row.iter().enumerate() {
+                    let mut w = word;
+                    let base = wi * 64;
+                    while w != 0 {
+                        let tz = w.trailing_zeros() as usize;
+                        blk_cols.push(base + tz);
+                        w &= w - 1;
+                    }
+                }
+            }
+            blk_row_ptr.push(blk_cols.len());
+        }
+    } else {
+        let mut cam_adj: Vec<Vec<usize>> = (0..n_cams)
+            .map(|ci| {
+                if fixed_cameras[ci] {
+                    Vec::new()
+                } else {
+                    vec![ci]
+                }
+            })
+            .collect();
+        for p_idx in 0..n_pts {
+            let slice = &pt_csr.obs[pt_csr.off[p_idx]..pt_csr.off[p_idx + 1]];
+            pt_cams.clear();
+            for o in slice {
+                if !fixed_cameras[o.camera_idx] {
+                    pt_cams.push(o.camera_idx);
+                }
+            }
+            if pt_cams.len() <= 1 {
+                continue;
+            }
+            pt_cams.sort_unstable();
+            pt_cams.dedup();
+            for (i, &ci) in pt_cams.iter().enumerate() {
+                for &cj in &pt_cams[i + 1..] {
+                    cam_adj[ci].push(cj);
+                    cam_adj[cj].push(ci);
+                }
+            }
+        }
+        for nbrs in &mut cam_adj {
+            nbrs.sort_unstable();
+            nbrs.dedup();
+            blk_cols.extend_from_slice(nbrs);
+            blk_row_ptr.push(blk_cols.len());
+        }
+    }
+    (blk_row_ptr, blk_cols)
+}
+
+fn expand_block_csr(
+    spec: &CsrBuildInput<'_>,
+    blk_row_ptr: &[usize],
+    blk_cols: &[usize],
+) -> Result<CsrMatrix<f64>> {
+    let mut row_ptr = Vec::with_capacity(spec.dim + 1);
+    row_ptr.push(0);
+    let mut total_nnz = 0usize;
+    for (ci, &is_fixed) in spec.fixed_cameras.iter().enumerate() {
+        let row_nnz = if is_fixed {
+            1usize
+        } else {
+            (blk_row_ptr[ci + 1] - blk_row_ptr[ci])
+                .checked_mul(6)
+                .and_then(|v| v.checked_add(spec.n_active_intr))
+                .ok_or(TheiaError::Numerical("BA system allocation overflow"))?
+        };
+        for _ in 0..6 {
+            total_nnz = total_nnz
+                .checked_add(row_nnz)
+                .ok_or(TheiaError::Numerical("BA system allocation overflow"))?;
+            row_ptr.push(total_nnz);
+        }
+    }
+    let intr_row_nnz = spec
+        .n_free_cams
+        .checked_mul(6)
+        .and_then(|v| v.checked_add(spec.n_active_intr))
+        .ok_or(TheiaError::Numerical("BA system allocation overflow"))?;
+    for &opt in spec.optimize_param {
+        let row_nnz = if opt { intr_row_nnz } else { 1 };
+        total_nnz = total_nnz
+            .checked_add(row_nnz)
+            .ok_or(TheiaError::Numerical("BA system allocation overflow"))?;
+        row_ptr.push(total_nnz);
+    }
+
+    let mut col_indices = Vec::new();
+    col_indices
+        .try_reserve_exact(total_nnz)
+        .map_err(|_| TheiaError::Numerical("BA system allocation overflow"))?;
+    for (ci, &is_fixed) in spec.fixed_cameras.iter().enumerate() {
+        if is_fixed {
+            for a in 0..6 {
+                col_indices.push(ci * 6 + a);
+            }
+        } else {
+            let nbrs = &blk_cols[blk_row_ptr[ci]..blk_row_ptr[ci + 1]];
+            for _a in 0..6 {
+                for &cj in nbrs {
+                    for b in 0..6 {
+                        col_indices.push(cj * 6 + b);
+                    }
+                }
+                for (b, &opt) in spec.optimize_param.iter().enumerate() {
+                    if opt {
+                        col_indices.push(spec.intr_off + b);
+                    }
+                }
+            }
+        }
+    }
+    for (a, &opt) in spec.optimize_param.iter().enumerate() {
+        if opt {
+            for (cj, &is_fixed) in spec.fixed_cameras.iter().enumerate() {
+                if !is_fixed {
+                    for b in 0..6 {
+                        col_indices.push(cj * 6 + b);
+                    }
+                }
+            }
+            for (b, &opt_b) in spec.optimize_param.iter().enumerate() {
+                if opt_b {
+                    col_indices.push(spec.intr_off + b);
+                }
+            }
+        } else {
+            col_indices.push(spec.intr_off + a);
+        }
+    }
+
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(total_nnz)
+        .map_err(|_| TheiaError::Numerical("BA system allocation overflow"))?;
+    values.resize(total_nnz, 0.0_f64);
+    CsrMatrix::from_parts(values, col_indices, row_ptr, spec.dim, spec.dim)
+        .map_err(|_| TheiaError::Numerical("BA sparse CSR construction failed"))
+}
+
+struct DampingSpec<'a> {
+    fixed_cameras: &'a [bool],
+    intr_off: usize,
+    optimize_param: &'a [bool],
+    u_diag: &'a [f64],
+    lambda: f64,
+}
+
+impl BlockCsrSchur {
+    fn build(
+        n_cams: usize,
+        fixed_cameras: &[bool],
+        n_p: usize,
+        optimize_param: &[bool],
+        pt_csr: &PointObsCsr,
+    ) -> Result<Self> {
+        let intr_off = n_cams
+            .checked_mul(6)
+            .ok_or(TheiaError::Numerical("BA system allocation overflow"))?;
+        let dim = intr_off
+            .checked_add(n_p)
+            .ok_or(TheiaError::Numerical("BA system allocation overflow"))?;
+
+        let mut free_cam_rank = vec![usize::MAX; n_cams];
+        let mut n_free_cams = 0usize;
+        for (ci, &is_fixed) in fixed_cameras.iter().enumerate() {
+            if !is_fixed {
+                free_cam_rank[ci] = n_free_cams;
+                n_free_cams += 1;
+            }
+        }
+        let mut active_intr_rank = [usize::MAX; 9];
+        let mut n_active_intr = 0usize;
+        for (a, &opt) in optimize_param.iter().enumerate().take(n_p) {
+            if opt {
+                active_intr_rank[a] = n_active_intr;
+                n_active_intr += 1;
+            }
+        }
+
+        let (blk_row_ptr, blk_cols) = build_covisibility_blocks(n_cams, fixed_cameras, pt_csr);
+        let blk_lut = if n_cams <= 256 {
+            let mut lut = vec![u32::MAX; n_cams * n_cams];
+            for ci in 0..n_cams {
+                let nbrs = &blk_cols[blk_row_ptr[ci]..blk_row_ptr[ci + 1]];
+                for (pos, &cj) in nbrs.iter().enumerate() {
+                    lut[ci * n_cams + cj] = pos as u32;
+                }
+            }
+            lut
+        } else {
+            Vec::new()
+        };
+
+        let spec = CsrBuildInput {
+            dim,
+            intr_off,
+            fixed_cameras,
+            optimize_param: &optimize_param[..n_p],
+            n_free_cams,
+            n_active_intr,
+        };
+        let csr = expand_block_csr(&spec, &blk_row_ptr, &blk_cols)?;
+
+        Ok(Self {
+            n_cams,
+            dim,
+            intr_off,
+            blk_row_ptr,
+            blk_cols,
+            blk_lut,
+            free_cam_rank,
+            n_free_cams,
+            active_intr_rank,
+            csr,
+        })
+    }
+
+    #[inline]
+    fn nnz(&self) -> usize {
+        self.csr.nnz()
+    }
+
+    #[inline]
+    fn block_pos(&self, ci: usize, cj: usize) -> usize {
+        if !self.blk_lut.is_empty() {
+            return self.blk_lut[ci * self.n_cams + cj] as usize;
+        }
+        let row = &self.blk_cols[self.blk_row_ptr[ci]..self.blk_row_ptr[ci + 1]];
+        row.binary_search(&cj).unwrap_or(0)
+    }
+
+    #[inline]
+    fn add_cam_block(
+        &self,
+        vals: &mut [f64],
+        ci: usize,
+        cj: usize,
+        blk: &FixedMatrix<f64, 6, 6>,
+        sign: f64,
+    ) {
+        let rp = self.csr.row_ptr();
+        let pos = self.block_pos(ci, cj);
+        let col_off = pos * 6;
+        for a in 0..6 {
+            let base = rp[ci * 6 + a] + col_off;
+            for b in 0..6 {
+                vals[base + b] += sign * blk[(a, b)];
+            }
+        }
+    }
+
+    #[inline]
+    fn add_cam_pair_sym(
+        &self,
+        vals: &mut [f64],
+        ci: usize,
+        cj: usize,
+        blk: &FixedMatrix<f64, 6, 6>,
+        sign: f64,
+    ) {
+        let rp = self.csr.row_ptr();
+        let pos_ij = self.block_pos(ci, cj) * 6;
+        let pos_ji = self.block_pos(cj, ci) * 6;
+        for a in 0..6 {
+            let base_ij = rp[ci * 6 + a] + pos_ij;
+            for b in 0..6 {
+                let v = sign * blk[(a, b)];
+                vals[base_ij + b] += v;
+                vals[rp[cj * 6 + b] + pos_ji + a] += v;
+            }
+        }
+    }
+
+    #[inline]
+    fn add_cam_intr_sym(&self, vals: &mut [f64], ci: usize, a: usize, intr_b: usize, delta: f64) {
+        let rp = self.csr.row_ptr();
+        let cam_nnz = (self.blk_row_ptr[ci + 1] - self.blk_row_ptr[ci]) * 6;
+        let rank_b = self.active_intr_rank[intr_b];
+        vals[rp[ci * 6 + a] + cam_nnz + rank_b] += delta;
+        let rank_c = self.free_cam_rank[ci];
+        vals[rp[self.intr_off + intr_b] + rank_c * 6 + a] += delta;
+    }
+
+    #[inline]
+    fn add_intr_sym(&self, vals: &mut [f64], a: usize, b: usize, delta: f64) {
+        let rp = self.csr.row_ptr();
+        let off = self.n_free_cams * 6;
+        let ra = self.active_intr_rank[a];
+        let rb = self.active_intr_rank[b];
+        vals[rp[self.intr_off + a] + off + rb] += delta;
+        if a != b {
+            vals[rp[self.intr_off + b] + off + ra] += delta;
+        }
+    }
+
+    #[inline]
+    fn apply_damping_and_fixed(&mut self, spec: &DampingSpec<'_>, rhs: &mut [f64]) {
+        let (vals, _, rp) = self.csr.as_parts_mut();
+        for (ci, &is_fixed) in spec.fixed_cameras.iter().enumerate() {
+            if is_fixed {
+                for a in 0..6 {
+                    let idx = ci * 6 + a;
+                    vals[rp[idx]] = 1.0;
+                    rhs[idx] = 0.0;
+                }
+            } else {
+                let diag_off = self.blk_cols[self.blk_row_ptr[ci]..self.blk_row_ptr[ci + 1]]
+                    .binary_search(&ci)
+                    .unwrap_or(0)
+                    * 6;
+                for a in 0..6 {
+                    let idx = ci * 6 + a;
+                    vals[rp[idx] + diag_off + a] += spec.lambda * (spec.u_diag[idx].abs() + 1.0);
+                }
+            }
+        }
+        let off = self.n_free_cams * 6;
+        for (a, &opt) in spec.optimize_param.iter().enumerate() {
+            let idx = self.intr_off + a;
+            if opt {
+                let ra = self.active_intr_rank[a];
+                vals[rp[idx] + off + ra] += spec.lambda * (spec.u_diag[idx].abs() + 1.0);
+            } else {
+                vals[rp[idx]] = 1.0;
+                rhs[idx] = 0.0;
+            }
+        }
+    }
+}
+
+/// Unified reduced-system representation: dense for `DenseCholesky`, true block-sparse CSR
+/// for `SparseLu` and `IterativePcg`.
+enum ReducedSchur {
+    Dense { dim: usize, vals: Vec<f64> },
+    Sparse(Box<BlockCsrSchur>),
+}
+
+impl ReducedSchur {
+    fn new<S: SchurSolver>(
+        n_cams: usize,
+        fixed_cameras: &[bool],
+        n_p: usize,
+        optimize_param: &[bool],
+        pt_csr: &PointObsCsr,
+    ) -> Result<Self> {
+        if S::PREFERS_SPARSE {
+            Ok(Self::Sparse(Box::new(BlockCsrSchur::build(
+                n_cams,
+                fixed_cameras,
+                n_p,
+                optimize_param,
+                pt_csr,
+            )?)))
+        } else {
+            let dim = n_cams
+                .checked_mul(6)
+                .and_then(|v| v.checked_add(n_p))
+                .ok_or(TheiaError::Numerical("BA system allocation overflow"))?;
+            let u_len = dim
+                .checked_mul(dim)
+                .ok_or(TheiaError::Numerical("BA system allocation overflow"))?;
+            let mut vals = Vec::new();
+            vals.try_reserve_exact(u_len)
+                .map_err(|_| TheiaError::Numerical("BA system allocation overflow"))?;
+            vals.resize(u_len, 0.0_f64);
+            Ok(Self::Dense { dim, vals })
+        }
+    }
+
+    #[inline]
+    fn dim(&self) -> usize {
+        match self {
+            Self::Dense { dim, .. } => *dim,
+            Self::Sparse(s) => s.dim,
+        }
+    }
+
+    #[inline]
+    fn val_len(&self) -> usize {
+        match self {
+            Self::Dense { vals, .. } => vals.len(),
+            Self::Sparse(s) => s.nnz(),
+        }
+    }
+
+    #[inline]
+    fn values_mut(&mut self) -> &mut [f64] {
+        match self {
+            Self::Dense { vals, .. } => vals,
+            Self::Sparse(s) => s.csr.as_parts_mut().0,
+        }
+    }
+
+    #[inline]
+    fn add_cam_block(
+        &self,
+        vals: &mut [f64],
+        ci: usize,
+        cj: usize,
+        blk: &FixedMatrix<f64, 6, 6>,
+        sign: f64,
+    ) {
+        match self {
+            Self::Dense { dim, .. } => {
+                let d = *dim;
+                for a in 0..6 {
+                    let row = (ci * 6 + a) * d + cj * 6;
+                    for b in 0..6 {
+                        vals[row + b] += sign * blk[(a, b)];
+                    }
+                }
+            }
+            Self::Sparse(s) => s.add_cam_block(vals, ci, cj, blk, sign),
+        }
+    }
+
+    #[inline]
+    fn add_cam_pair_sym(
+        &self,
+        vals: &mut [f64],
+        ci: usize,
+        cj: usize,
+        blk: &FixedMatrix<f64, 6, 6>,
+        sign: f64,
+    ) {
+        match self {
+            Self::Dense { dim, .. } => {
+                let d = *dim;
+                for a in 0..6 {
+                    let row_ij = (ci * 6 + a) * d + cj * 6;
+                    for b in 0..6 {
+                        let v = sign * blk[(a, b)];
+                        vals[row_ij + b] += v;
+                        vals[(cj * 6 + b) * d + (ci * 6 + a)] += v;
+                    }
+                }
+            }
+            Self::Sparse(s) => s.add_cam_pair_sym(vals, ci, cj, blk, sign),
+        }
+    }
+
+    #[inline]
+    fn add_cam_intr_sym(
+        &self,
+        vals: &mut [f64],
+        ci: usize,
+        a: usize,
+        intr_off: usize,
+        intr_b: usize,
+        delta: f64,
+    ) {
+        match self {
+            Self::Dense { dim, .. } => {
+                let d = *dim;
+                vals[(ci * 6 + a) * d + (intr_off + intr_b)] += delta;
+                vals[(intr_off + intr_b) * d + (ci * 6 + a)] += delta;
+            }
+            Self::Sparse(s) => s.add_cam_intr_sym(vals, ci, a, intr_b, delta),
+        }
+    }
+
+    #[inline]
+    fn add_intr_sym(&self, vals: &mut [f64], intr_off: usize, a: usize, b: usize, delta: f64) {
+        match self {
+            Self::Dense { dim, .. } => {
+                let d = *dim;
+                vals[(intr_off + a) * d + (intr_off + b)] += delta;
+                if a != b {
+                    vals[(intr_off + b) * d + (intr_off + a)] += delta;
+                }
+            }
+            Self::Sparse(s) => s.add_intr_sym(vals, a, b, delta),
+        }
+    }
+
+    fn apply_damping_and_fixed(&mut self, spec: &DampingSpec<'_>, rhs: &mut [f64]) {
+        match self {
+            Self::Dense { dim, vals } => {
+                let d = *dim;
+                for (ci, &is_fixed) in spec.fixed_cameras.iter().enumerate() {
+                    if is_fixed {
+                        for a in 0..6 {
+                            let idx = ci * 6 + a;
+                            vals[idx * d + idx] = 1.0;
+                            rhs[idx] = 0.0;
+                        }
+                    } else {
+                        for a in 0..6 {
+                            let idx = ci * 6 + a;
+                            vals[idx * d + idx] += spec.lambda * (spec.u_diag[idx].abs() + 1.0);
+                        }
+                    }
+                }
+                for (a, &opt) in spec.optimize_param.iter().enumerate() {
+                    let idx = spec.intr_off + a;
+                    if opt {
+                        vals[idx * d + idx] += spec.lambda * (spec.u_diag[idx].abs() + 1.0);
+                    } else {
+                        vals[idx * d + idx] = 1.0;
+                        rhs[idx] = 0.0;
+                    }
+                }
+            }
+            Self::Sparse(s) => s.apply_damping_and_fixed(spec, rhs),
+        }
+    }
+
+    fn solve<S: SchurSolver>(&self, solver: &S, rhs: &[f64]) -> Option<Vec<f64>> {
+        match self {
+            Self::Dense { dim, vals } => solver.solve_reduced(*dim, vals, rhs),
+            Self::Sparse(s) => solver.solve_reduced_csr(s.dim, &s.csr, rhs),
+        }
+    }
+}
+
+/// Reusable per-chunk workspace allocated ONCE before the LM loop (eliminating tens of MB of
+/// per-iteration heap churn).
+struct ChunkScratch {
+    p_start: usize,
+    p_end: usize,
+    vals: Vec<f64>,
+    u_diag: Vec<f64>,
+    rhs: Vec<f64>,
+    pt_inv_gp: Vec<(FixedMatrix<f64, 3, 3>, FixedVector<f64, 3>)>,
+    w_tmp: Vec<(usize, FixedMatrix<f64, 6, 3>)>,
+    err: Option<&'static str>,
+}
+
+struct ChunkOutputs<'a> {
+    p_start: usize,
+    p_end: usize,
+    vals: &'a mut [f64],
+    u_diag: &'a mut [f64],
+    rhs: &'a mut [f64],
+    pt_inv_gp: &'a mut [(FixedMatrix<f64, 3, 3>, FixedVector<f64, 3>)],
+    w_tmp: &'a mut Vec<(usize, FixedMatrix<f64, 6, 3>)>,
+}
+
+struct PoseChunkInputs<'a, C, L> {
+    cams: &'a [C],
+    poses: &'a [CameraPose],
+    points: &'a [Vector3<f64>],
+    fixed_cameras: &'a [bool],
+    pt_csr: &'a PointObsCsr,
+    reduced: &'a ReducedSchur,
+    loss: L,
+    lambda: f64,
+}
+
+struct SharedChunkInputs<'a, C, L> {
+    cam: &'a C,
+    poses: &'a [CameraPose],
+    points: &'a [Vector3<f64>],
+    fixed_cameras: &'a [bool],
+    optimize_param: &'a [bool],
+    intr_off: usize,
+    pt_csr: &'a PointObsCsr,
+    reduced: &'a ReducedSchur,
+    loss: L,
+    lambda: f64,
+}
+
+impl ChunkScratch {
+    #[inline]
+    fn as_outputs(&mut self) -> ChunkOutputs<'_> {
+        ChunkOutputs {
+            p_start: self.p_start,
+            p_end: self.p_end,
+            vals: &mut self.vals,
+            u_diag: &mut self.u_diag,
+            rhs: &mut self.rhs,
+            pt_inv_gp: &mut self.pt_inv_gp,
+            w_tmp: &mut self.w_tmp,
+        }
+    }
+    fn build_all(n_pts: usize, n_chunks: usize, val_len: usize, dim: usize) -> Result<Vec<Self>> {
+        let pt_chunk_sz = n_pts.div_ceil(n_chunks).max(1);
+        let actual_chunks = n_pts.div_ceil(pt_chunk_sz).max(1);
+        let mut chunks = Vec::with_capacity(actual_chunks);
+        for ci in 0..actual_chunks {
+            let p_start = (ci * pt_chunk_sz).min(n_pts);
+            let p_end = (p_start + pt_chunk_sz).min(n_pts);
+            let len = p_end - p_start;
+            let mut vals = Vec::new();
+            if actual_chunks > 1 {
+                vals.try_reserve_exact(val_len)
+                    .map_err(|_| TheiaError::Numerical("BA system allocation overflow"))?;
+                vals.resize(val_len, 0.0_f64);
+            }
+            chunks.push(Self {
+                p_start,
+                p_end,
+                vals,
+                u_diag: if actual_chunks > 1 {
+                    vec![0.0_f64; dim]
+                } else {
+                    Vec::new()
+                },
+                rhs: if actual_chunks > 1 {
+                    vec![0.0_f64; dim]
+                } else {
+                    Vec::new()
+                },
+                pt_inv_gp: vec![
+                    (
+                        FixedMatrix::<f64, 3, 3>::zeros(),
+                        FixedVector::<f64, 3>::zeros(),
+                    );
+                    len
+                ],
+                w_tmp: Vec::with_capacity(16),
+                err: None,
+            });
+        }
+        Ok(chunks)
     }
 }
 
@@ -178,22 +1020,99 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
         if obs.is_empty() || cams.len() != poses.len() {
             return None;
         }
-        let mut robust = 0.0_f64;
-        let mut sq = 0.0_f64;
-        for o in obs {
-            if o.camera_idx >= poses.len()
-                || o.point_idx >= points.len()
-                || !o.uv.x.is_finite()
-                || !o.uv.y.is_finite()
-            {
-                return None;
+        let loss = self.loss;
+        let eval_slice = |slice: &[BaObservation]| -> Option<(f64, f64)> {
+            let mut robust = 0.0_f64;
+            let mut sq = 0.0_f64;
+            for o in slice {
+                if o.camera_idx >= poses.len()
+                    || o.point_idx >= points.len()
+                    || !o.uv.x.is_finite()
+                    || !o.uv.y.is_finite()
+                {
+                    return None;
+                }
+                let p_cam = poses[o.camera_idx].transform_point(points[o.point_idx]);
+                let proj = cams[o.camera_idx].project(p_cam)?;
+                let r2 = (o.uv.x - proj.x).powi(2) + (o.uv.y - proj.y).powi(2);
+                robust += loss.cost(r2);
+                sq += r2;
             }
-            let p_cam = poses[o.camera_idx].transform_point(points[o.point_idx]);
-            let proj = cams[o.camera_idx].project(p_cam)?;
-            let r2 = (o.uv.x - proj.x).powi(2) + (o.uv.y - proj.y).powi(2);
-            robust += self.loss.cost(r2);
-            sq += r2;
+            (robust.is_finite() && sq.is_finite()).then_some((robust, sq))
+        };
+        let (robust, sq) = if obs.len() < 4_096 {
+            eval_slice(obs)?
+        } else {
+            let chunk_sz = obs.len().div_ceil(8).max(1_024);
+            let n_chunks = obs.len().div_ceil(chunk_sz);
+            let partials: Vec<Option<(f64, f64)>> =
+                moirai::map_collect_index_with::<moirai::Parallel, _, _>(n_chunks, |ci| {
+                    let s = ci * chunk_sz;
+                    let e = (s + chunk_sz).min(obs.len());
+                    eval_slice(&obs[s..e])
+                });
+            let mut tot_r = 0.0_f64;
+            let mut tot_s = 0.0_f64;
+            for p in partials {
+                let (r, s) = p?;
+                tot_r += r;
+                tot_s += s;
+            }
+            (tot_r, tot_s)
+        };
+        (robust.is_finite() && sq.is_finite()).then_some((robust, (sq / obs.len() as f64).sqrt()))
+    }
+
+    fn rms_and_cost_shared(
+        &self,
+        cam: &C,
+        poses: &[CameraPose],
+        points: &[Vector3<f64>],
+        obs: &[BaObservation],
+    ) -> Option<(f64, f64)> {
+        if obs.is_empty() {
+            return None;
         }
+        let loss = self.loss;
+        let eval_slice = |slice: &[BaObservation]| -> Option<(f64, f64)> {
+            let mut robust = 0.0_f64;
+            let mut sq = 0.0_f64;
+            for o in slice {
+                if o.camera_idx >= poses.len()
+                    || o.point_idx >= points.len()
+                    || !o.uv.x.is_finite()
+                    || !o.uv.y.is_finite()
+                {
+                    return None;
+                }
+                let p_cam = poses[o.camera_idx].transform_point(points[o.point_idx]);
+                let proj = cam.project(p_cam)?;
+                let r2 = (o.uv.x - proj.x).powi(2) + (o.uv.y - proj.y).powi(2);
+                robust += loss.cost(r2);
+                sq += r2;
+            }
+            (robust.is_finite() && sq.is_finite()).then_some((robust, sq))
+        };
+        let (robust, sq) = if obs.len() < 4_096 {
+            eval_slice(obs)?
+        } else {
+            let chunk_sz = obs.len().div_ceil(8).max(1_024);
+            let n_chunks = obs.len().div_ceil(chunk_sz);
+            let partials: Vec<Option<(f64, f64)>> =
+                moirai::map_collect_index_with::<moirai::Parallel, _, _>(n_chunks, |ci| {
+                    let s = ci * chunk_sz;
+                    let e = (s + chunk_sz).min(obs.len());
+                    eval_slice(&obs[s..e])
+                });
+            let mut tot_r = 0.0_f64;
+            let mut tot_s = 0.0_f64;
+            for p in partials {
+                let (r, s) = p?;
+                tot_r += r;
+                tot_s += s;
+            }
+            (tot_r, tot_s)
+        };
         (robust.is_finite() && sq.is_finite()).then_some((robust, (sq / obs.len() as f64).sqrt()))
     }
 
@@ -248,11 +1167,112 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
         self.optimize_multi_camera_with_fixed_cameras(cams, poses, points, obs, &fixed)
     }
 
+    /// Assemble pose-only Schur blocks for point range `out.p_start..out.p_end`.
+    fn assemble_pose_chunk(
+        inp: &PoseChunkInputs<'_, C, L>,
+        out: &mut ChunkOutputs<'_>,
+    ) -> core::result::Result<(), &'static str> {
+        out.vals.fill(0.0);
+        out.u_diag.fill(0.0);
+        out.rhs.fill(0.0);
+        for (local_i, p_idx) in (out.p_start..out.p_end).enumerate() {
+            let slice = &inp.pt_csr.obs[inp.pt_csr.off[p_idx]..inp.pt_csr.off[p_idx + 1]];
+            if slice.is_empty() {
+                out.pt_inv_gp[local_i] = (
+                    FixedMatrix::<f64, 3, 3>::zeros(),
+                    FixedVector::<f64, 3>::zeros(),
+                );
+                continue;
+            }
+            let pw = inp.points[p_idx];
+            let mut vp = FixedMatrix::<f64, 3, 3>::zeros();
+            let mut gp = FixedVector::<f64, 3>::zeros();
+            out.w_tmp.clear();
+            for o in slice {
+                let pose = inp.poses[o.camera_idx];
+                let cam = &inp.cams[o.camera_idx];
+                let p_rot = pose.r * pw;
+                let q = p_rot + pose.t;
+                let proj = cam.project(q).ok_or("point behind camera")?;
+                let (jp, _) = cam.project_jacobian(q).ok_or("jacobian failed")?;
+                let r = FixedVector::new([o.uv.x - proj.x, o.uv.y - proj.y]);
+                let wt = inp.loss.weight(r.norm_squared());
+                let j_pt = jp * pose.r;
+                let jt_p = j_pt.transpose();
+                vp += (jt_p * j_pt) * wt;
+                gp += jt_p * (r * wt);
+                if inp.fixed_cameras[o.camera_idx] {
+                    continue;
+                }
+                let neg_jp_px = -(jp * FixedMatrix::cross_matrix(p_rot));
+                let mut j_cam = FixedMatrix::<f64, 2, 6>::zeros();
+                for row in 0..2 {
+                    for col in 0..3 {
+                        j_cam[(row, col)] = neg_jp_px[(row, col)];
+                        j_cam[(row, col + 3)] = jp[(row, col)];
+                    }
+                }
+                let jt_c = j_cam.transpose();
+                let u_blk = (jt_c * j_cam) * wt;
+                let c_off = o.camera_idx * 6;
+                for a in 0..6 {
+                    out.u_diag[c_off + a] += u_blk[(a, a)];
+                }
+                inp.reduced
+                    .add_cam_block(out.vals, o.camera_idx, o.camera_idx, &u_blk, 1.0);
+                let gc_blk = jt_c * (r * wt);
+                for a in 0..6 {
+                    out.rhs[c_off + a] += gc_blk[a];
+                }
+                let w_blk = (jt_c * j_pt) * wt;
+                if let Some((_, existing)) =
+                    out.w_tmp.iter_mut().find(|(ci, _)| *ci == o.camera_idx)
+                {
+                    *existing += w_blk;
+                } else {
+                    out.w_tmp.push((o.camera_idx, w_blk));
+                }
+            }
+            for i in 0..3 {
+                vp[(i, i)] += inp.lambda * (vp[(i, i)].abs() + 1.0);
+            }
+            let Some(vi) = vp.try_inverse() else {
+                out.pt_inv_gp[local_i] = (
+                    FixedMatrix::<f64, 3, 3>::zeros(),
+                    FixedVector::<f64, 3>::zeros(),
+                );
+                continue;
+            };
+            out.pt_inv_gp[local_i] = (vi, gp);
+            if out.w_tmp.is_empty() {
+                continue;
+            }
+            let vig = vi * gp;
+            for (ii, &(ci, wi)) in out.w_tmp.iter().enumerate() {
+                let wi_vi = wi * vi;
+                let r_upd = wi * vig;
+                for a in 0..6 {
+                    out.rhs[ci * 6 + a] -= r_upd[a];
+                }
+                for &(cj, wj) in &out.w_tmp[ii..] {
+                    let s_blk = wi_vi * wj.transpose();
+                    if ci == cj {
+                        inp.reduced.add_cam_block(out.vals, ci, cj, &s_blk, -1.0);
+                    } else {
+                        inp.reduced.add_cam_pair_sym(out.vals, ci, cj, &s_blk, -1.0);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Optimize camera poses and 3-D point positions with per-camera intrinsics while holding
     /// cameras marked `true` in `fixed_cameras` exactly fixed.
     ///
-    /// Fixed camera observations still constrain 3-D point positions (`V`, `g_p`), locking both
-    /// the 6-DOF world frame and metric scale when two or more calibrated anchors are pinned.
+    /// Uses point-bucketed flat CSR observations, pre-allocated parallel chunk workspaces (zero
+    /// per-iteration heap churn), matrix-free back-substitution, and true block-sparse CSR Schur
+    /// assembly when `S::PREFERS_SPARSE` is `true` (`SparseLu` / `IterativePcg`).
     ///
     /// # Errors
     /// Returns [`TheiaError::Numerical`] if points lie behind cameras or indices are invalid.
@@ -275,185 +1295,114 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
             .ok_or(TheiaError::Numerical("initial BA projection failed"))?;
         let mut cur_rms = initial_rms_px;
         let mut lambda = 1e-3_f64;
-        let cam_dim = n_cams
-            .checked_mul(6)
-            .ok_or(TheiaError::Numerical("BA system allocation overflow"))?;
-        let u_len = cam_dim
-            .checked_mul(cam_dim)
-            .ok_or(TheiaError::Numerical("BA system allocation overflow"))?;
         let mut accepted = 0usize;
 
-        // Precompute flat CSR-indexed W-block capacity once before the LM loop (zero per-iter heap allocs).
-        let mut w_counts = vec![0usize; n_pts];
-        for o in obs {
-            if !fixed_cameras[o.camera_idx] {
-                w_counts[o.point_idx] += 1;
-            }
-        }
-        let mut w_offsets = vec![0usize; n_pts + 1];
-        for i in 0..n_pts {
-            w_offsets[i + 1] = w_offsets[i] + w_counts[i];
-        }
-        let mut w_entries = Vec::new();
-        w_entries
-            .try_reserve_exact(w_offsets[n_pts])
-            .map_err(|_| TheiaError::Numerical("BA system allocation overflow"))?;
-        w_entries.resize(
-            w_offsets[n_pts],
-            (0usize, FixedMatrix::<f64, 6, 3>::zeros()),
-        );
-        let mut w_len = vec![0usize; n_pts];
+        let pt_csr = PointObsCsr::build(n_pts, obs)?;
+        let mut reduced = ReducedSchur::new::<S>(n_cams, fixed_cameras, 0, &[], &pt_csr)?;
+        let cam_dim = reduced.dim();
+        let val_len = reduced.val_len();
 
-        let mut u = Vec::new();
-        u.try_reserve_exact(u_len)
-            .map_err(|_| TheiaError::Numerical("BA system allocation overflow"))?;
-        u.resize(u_len, 0.0_f64);
-        let mut s_mat = Vec::new();
-        s_mat
-            .try_reserve_exact(u_len)
-            .map_err(|_| TheiaError::Numerical("BA system allocation overflow"))?;
-        s_mat.resize(u_len, 0.0_f64);
-        let mut g_c = vec![0.0_f64; cam_dim];
+        // Bound parallel worker scratch (<= 8 workers, <= 32 MB total reduced-system scratch).
+        let max_chunks_by_mem = (2 * 1024 * 1024 / val_len.max(1)).clamp(1, 8);
+        let n_chunks = if obs.len() >= 2_048 && n_pts >= 64 {
+            max_chunks_by_mem
+        } else {
+            1
+        };
+        let mut chunks = ChunkScratch::build_all(n_pts, n_chunks, val_len, cam_dim)?;
+        let actual_chunks = chunks.len();
+        let pt_chunk_sz = n_pts.div_ceil(actual_chunks).max(1);
+
+        let mut u_diag = vec![0.0_f64; cam_dim];
         let mut rhs = vec![0.0_f64; cam_dim];
-        let mut v = vec![FixedMatrix::<f64, 3, 3>::zeros(); n_pts];
-        let mut g_p = vec![FixedVector::<f64, 3>::zeros(); n_pts];
-        let mut v_inv = vec![FixedMatrix::<f64, 3, 3>::zeros(); n_pts];
         let mut cand_poses = poses.to_vec();
         let mut cand_pts = points.to_vec();
+        let loss = self.loss;
 
         for _ in 0..self.max_iterations {
-            u.fill(0.0);
-            g_c.fill(0.0);
-            v.fill(FixedMatrix::<f64, 3, 3>::zeros());
-            g_p.fill(FixedVector::<f64, 3>::zeros());
-            w_len.fill(0);
+            let poses_ref: &[CameraPose] = poses;
+            let pts_ref: &[Vector3<f64>] = points;
 
-            for o in obs {
-                let pose = poses[o.camera_idx];
-                let cam = &cams[o.camera_idx];
-                let pw = points[o.point_idx];
-                let p_rot = pose.r * pw;
-                let q = p_rot + pose.t;
-                let proj = cam
-                    .project(q)
-                    .ok_or(TheiaError::Numerical("point behind camera"))?;
-                let (jp, _) = cam
-                    .project_jacobian(q)
-                    .ok_or(TheiaError::Numerical("jacobian failed"))?;
-                let r = FixedVector::new([o.uv.x - proj.x, o.uv.y - proj.y]);
-                let wt = self.loss.weight(r.norm_squared());
-                let j_pt = jp * pose.r;
-                let jt_p = j_pt.transpose();
-                v[o.point_idx] += (jt_p * j_pt) * wt;
-                g_p[o.point_idx] += jt_p * (r * wt);
-                if fixed_cameras[o.camera_idx] {
-                    continue;
+            let inp = PoseChunkInputs {
+                cams,
+                poses: poses_ref,
+                points: pts_ref,
+                fixed_cameras,
+                pt_csr: &pt_csr,
+                reduced: &reduced,
+                loss,
+                lambda,
+            };
+            if actual_chunks == 1 {
+                let c0 = &mut chunks[0];
+                // Split borrow: assemble directly into `reduced`'s value buffer when single-chunk.
+                let mut tmp_vals = core::mem::take(&mut c0.vals);
+                if tmp_vals.len() != val_len {
+                    tmp_vals.resize(val_len, 0.0);
                 }
-                let neg_jp_px = -(jp * FixedMatrix::cross_matrix(p_rot));
-                let mut j_cam = FixedMatrix::<f64, 2, 6>::zeros();
-                for row in 0..2 {
-                    for col in 0..3 {
-                        j_cam[(row, col)] = neg_jp_px[(row, col)];
-                        j_cam[(row, col + 3)] = jp[(row, col)];
-                    }
-                }
-                let jt_c = j_cam.transpose();
-                let u_blk = (jt_c * j_cam) * wt;
-                let c_off = o.camera_idx * 6;
-                for a in 0..6 {
-                    for b in 0..6 {
-                        u[(c_off + a) * cam_dim + (c_off + b)] += u_blk[(a, b)];
-                    }
-                }
-                let gc_blk = jt_c * (r * wt);
-                for a in 0..6 {
-                    g_c[c_off + a] += gc_blk[a];
-                }
-                let w_blk = (jt_c * j_pt) * wt;
-                let p_idx = o.point_idx;
-                let start = w_offsets[p_idx];
-                let len = w_len[p_idx];
-                if let Some((_, existing)) = w_entries[start..start + len]
-                    .iter_mut()
-                    .find(|(ci, _)| *ci == o.camera_idx)
-                {
-                    *existing += w_blk;
-                } else {
-                    w_entries[start + len] = (o.camera_idx, w_blk);
-                    w_len[p_idx] = len + 1;
-                }
-            }
-
-            // Apply LM damping on free cameras and identity decoupling on fixed cameras.
-            for (ci, &is_fixed) in fixed_cameras.iter().enumerate() {
-                if is_fixed {
-                    for a in 0..6 {
-                        let idx = ci * 6 + a;
-                        u[idx * cam_dim + idx] = 1.0;
-                        g_c[idx] = 0.0;
-                    }
-                } else {
-                    for a in 0..6 {
-                        let idx = ci * 6 + a;
-                        u[idx * cam_dim + idx] += lambda * (u[idx * cam_dim + idx].abs() + 1.0);
-                    }
-                }
-            }
-
-            // Form symmetric Schur complement S = U - W V^{-1} W^T (upper triangle + mirror) and rhs.
-            s_mat.copy_from_slice(&u);
-            rhs.copy_from_slice(&g_c);
-            v_inv.fill(FixedMatrix::<f64, 3, 3>::zeros());
-            for p_idx in 0..n_pts {
-                let len_p = w_len[p_idx];
-                if len_p == 0 {
-                    continue;
-                }
-                let mut vp = v[p_idx];
-                for i in 0..3 {
-                    vp[(i, i)] += lambda * (vp[(i, i)].abs() + 1.0);
-                }
-                let Some(vi) = vp.try_inverse() else {
-                    continue;
+                let mut out = ChunkOutputs {
+                    p_start: c0.p_start,
+                    p_end: c0.p_end,
+                    vals: &mut tmp_vals,
+                    u_diag: &mut u_diag,
+                    rhs: &mut rhs,
+                    pt_inv_gp: &mut c0.pt_inv_gp,
+                    w_tmp: &mut c0.w_tmp,
                 };
-                v_inv[p_idx] = vi;
-                let vig = vi * g_p[p_idx];
-                let slice = &w_entries[w_offsets[p_idx]..w_offsets[p_idx] + len_p];
-                for (ii, &(ci, wi)) in slice.iter().enumerate() {
-                    let wi_vi = wi * vi;
-                    let r_upd = wi * vig;
-                    for a in 0..6 {
-                        rhs[ci * 6 + a] -= r_upd[a];
+                if let Err(msg) = Self::assemble_pose_chunk(&inp, &mut out) {
+                    return Err(TheiaError::Numerical(msg));
+                }
+                reduced.values_mut().copy_from_slice(&tmp_vals);
+                c0.vals = tmp_vals;
+            } else {
+                moirai::for_each_chunk_mut_enumerated_with::<moirai::Parallel, _, _>(
+                    &mut chunks,
+                    1,
+                    |_, sl| {
+                        let c = &mut sl[0];
+                        let mut out = c.as_outputs();
+                        c.err = Self::assemble_pose_chunk(&inp, &mut out).err();
+                    },
+                );
+                if let Some(msg) = chunks.iter().find_map(|c| c.err) {
+                    return Err(TheiaError::Numerical(msg));
+                }
+                let dst_vals = reduced.values_mut();
+                dst_vals.fill(0.0);
+                u_diag.fill(0.0);
+                rhs.fill(0.0);
+                for c in &chunks {
+                    for (dst, &src) in dst_vals.iter_mut().zip(&c.vals) {
+                        *dst += src;
                     }
-                    for &(cj, wj) in &slice[ii..] {
-                        let s_blk = wi_vi * wj.transpose();
-                        if ci == cj {
-                            for a in 0..6 {
-                                for b in 0..6 {
-                                    s_mat[(ci * 6 + a) * cam_dim + (cj * 6 + b)] -= s_blk[(a, b)];
-                                }
-                            }
-                        } else {
-                            for a in 0..6 {
-                                for b in 0..6 {
-                                    let val = s_blk[(a, b)];
-                                    s_mat[(ci * 6 + a) * cam_dim + (cj * 6 + b)] -= val;
-                                    s_mat[(cj * 6 + b) * cam_dim + (ci * 6 + a)] -= val;
-                                }
-                            }
-                        }
+                    for (dst, &src) in u_diag.iter_mut().zip(&c.u_diag) {
+                        *dst += src;
+                    }
+                    for (dst, &src) in rhs.iter_mut().zip(&c.rhs) {
+                        *dst += src;
                     }
                 }
             }
 
-            let Some(dc) = self
-                .solver
-                .solve_reduced(cam_dim, &s_mat, &rhs)
+            reduced.apply_damping_and_fixed(
+                &DampingSpec {
+                    fixed_cameras,
+                    intr_off: cam_dim,
+                    optimize_param: &[],
+                    u_diag: &u_diag,
+                    lambda,
+                },
+                &mut rhs,
+            );
+
+            let Some(dc) = reduced
+                .solve(&self.solver, &rhs)
                 .filter(|v| v.iter().all(|x| x.is_finite()))
             else {
                 lambda = (lambda * 10.0).min(1e9);
                 continue;
             };
+
             cand_poses.copy_from_slice(poses);
             for (ci, p) in cand_poses.iter_mut().enumerate() {
                 if fixed_cameras[ci] {
@@ -465,31 +1414,71 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                     p.t + Vector3::new(dc[off + 3], dc[off + 4], dc[off + 5]),
                 );
             }
-            cand_pts.copy_from_slice(points);
-            let mut dp_sq = 0.0_f64;
-            for (p_idx, pt) in cand_pts.iter_mut().enumerate() {
-                let mut sum = g_p[p_idx];
-                let start = w_offsets[p_idx];
-                for &(ci, wi) in &w_entries[start..start + w_len[p_idx]] {
-                    let off = ci * 6;
-                    let dcv = FixedVector::new([
-                        dc[off],
-                        dc[off + 1],
-                        dc[off + 2],
-                        dc[off + 3],
-                        dc[off + 4],
-                        dc[off + 5],
-                    ]);
-                    sum -= wi.transpose() * dcv;
+
+            // Matrix-free in-place parallel back-substitution:
+            //   W_{i,p}^T * dc_i = wt * J_pt^T * (J_cam * dc_i)
+            let dc_ref: &[f64] = &dc;
+            let chunks_ref: &[ChunkScratch] = &chunks;
+            let pt_csr_ref: &PointObsCsr = &pt_csr;
+            let update_chunk = |ci: usize, out_slice: &mut [Vector3<f64>]| {
+                let c = &chunks_ref[ci];
+                for (local_i, dst) in out_slice.iter_mut().enumerate() {
+                    let p_idx = c.p_start + local_i;
+                    let pw = pts_ref[p_idx];
+                    let slice = &pt_csr_ref.obs[pt_csr_ref.off[p_idx]..pt_csr_ref.off[p_idx + 1]];
+                    if slice.is_empty() {
+                        *dst = pw;
+                        continue;
+                    }
+                    let (vi, mut sum) = c.pt_inv_gp[local_i];
+                    for o in slice {
+                        if fixed_cameras[o.camera_idx] {
+                            continue;
+                        }
+                        let pose = poses_ref[o.camera_idx];
+                        let cam = &cams[o.camera_idx];
+                        let p_rot = pose.r * pw;
+                        let q = p_rot + pose.t;
+                        let (Some(proj), Some((jp, _))) = (cam.project(q), cam.project_jacobian(q))
+                        else {
+                            continue;
+                        };
+                        let r2 = (o.uv.x - proj.x).powi(2) + (o.uv.y - proj.y).powi(2);
+                        let wt = loss.weight(r2);
+                        let off = o.camera_idx * 6;
+                        let dw = Vector3::new(dc_ref[off], dc_ref[off + 1], dc_ref[off + 2]);
+                        let dt = Vector3::new(dc_ref[off + 3], dc_ref[off + 4], dc_ref[off + 5]);
+                        let dq = dw.cross(p_rot) + dt;
+                        let j_dc = FixedVector::new([
+                            jp[(0, 0)] * dq.x + jp[(0, 1)] * dq.y + jp[(0, 2)] * dq.z,
+                            jp[(1, 0)] * dq.x + jp[(1, 1)] * dq.y + jp[(1, 2)] * dq.z,
+                        ]);
+                        let j_pt = jp * pose.r;
+                        sum -= j_pt.transpose() * (j_dc * wt);
+                    }
+                    let dp = vi * sum;
+                    *dst = pw + Vector3::new(dp[0], dp[1], dp[2]);
                 }
-                let dp = v_inv[p_idx] * sum;
-                dp_sq += dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2];
-                *pt += Vector3::new(dp[0], dp[1], dp[2]);
+            };
+            if actual_chunks == 1 {
+                update_chunk(0, &mut cand_pts);
+            } else {
+                moirai::for_each_chunk_mut_enumerated_with::<moirai::Parallel, _, _>(
+                    &mut cand_pts,
+                    pt_chunk_sz,
+                    update_chunk,
+                );
             }
+
             if let Some((new_cost, new_rms)) =
                 self.rms_and_cost_multi(cams, &cand_poses, &cand_pts, obs)
                 && new_cost < cur_cost
             {
+                let dp_sq: f64 = cand_pts
+                    .iter()
+                    .zip(points.iter())
+                    .map(|(a, b)| (*a - *b).norm_squared())
+                    .sum();
                 poses.copy_from_slice(&cand_poses);
                 points.copy_from_slice(&cand_pts);
                 cur_cost = new_cost;
@@ -509,6 +1498,199 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
             final_rms_px: cur_rms,
             iterations: accepted,
         })
+    }
+
+    #[inline]
+    fn accumulate_shared_obs(
+        inp: &SharedChunkInputs<'_, C, L>,
+        o: &BaObservation,
+        pw: Vector3<f64>,
+        pt_acc: &mut (FixedMatrix<f64, 3, 3>, FixedVector<f64, 3>, [f64; 27]),
+        out: &mut ChunkOutputs<'_>,
+    ) -> core::result::Result<(), &'static str> {
+        let n_p = inp.optimize_param.len();
+        let pose = inp.poses[o.camera_idx];
+        let p_rot = pose.r * pw;
+        let q = p_rot + pose.t;
+        let proj = inp.cam.project(q).ok_or("point behind camera")?;
+        let (jp, jk_raw) = inp.cam.project_jacobian(q).ok_or("jacobian failed")?;
+        let r = FixedVector::new([o.uv.x - proj.x, o.uv.y - proj.y]);
+        let wt = inp.loss.weight(r.norm_squared());
+        let j_pt = jp * pose.r;
+        let jt_p = j_pt.transpose();
+        pt_acc.0 += (jt_p * j_pt) * wt;
+        pt_acc.1 += jt_p * (r * wt);
+
+        for a in 0..n_p {
+            if !inp.optimize_param[a] {
+                continue;
+            }
+            let ja0 = jk_raw[a];
+            let ja1 = jk_raw[n_p + a];
+            out.rhs[inp.intr_off + a] += (ja0 * r[0] + ja1 * r[1]) * wt;
+            for b in a..n_p {
+                if !inp.optimize_param[b] {
+                    continue;
+                }
+                let val = (ja0 * jk_raw[b] + ja1 * jk_raw[n_p + b]) * wt;
+                if a == b {
+                    out.u_diag[inp.intr_off + a] += val;
+                }
+                inp.reduced.add_intr_sym(out.vals, inp.intr_off, a, b, val);
+            }
+            for col in 0..3 {
+                pt_acc.2[a * 3 + col] += (ja0 * j_pt[(0, col)] + ja1 * j_pt[(1, col)]) * wt;
+            }
+        }
+
+        if inp.fixed_cameras[o.camera_idx] {
+            return Ok(());
+        }
+        let neg_jp_px = -(jp * FixedMatrix::cross_matrix(p_rot));
+        let mut j_cam = FixedMatrix::<f64, 2, 6>::zeros();
+        for row in 0..2 {
+            for col in 0..3 {
+                j_cam[(row, col)] = neg_jp_px[(row, col)];
+                j_cam[(row, col + 3)] = jp[(row, col)];
+            }
+        }
+        let jt_c = j_cam.transpose();
+        let u_blk = (jt_c * j_cam) * wt;
+        let c_off = o.camera_idx * 6;
+        for a in 0..6 {
+            out.u_diag[c_off + a] += u_blk[(a, a)];
+        }
+        inp.reduced
+            .add_cam_block(out.vals, o.camera_idx, o.camera_idx, &u_blk, 1.0);
+        for a in 0..6 {
+            for b in 0..n_p {
+                if !inp.optimize_param[b] {
+                    continue;
+                }
+                let val = (j_cam[(0, a)] * jk_raw[b] + j_cam[(1, a)] * jk_raw[n_p + b]) * wt;
+                inp.reduced
+                    .add_cam_intr_sym(out.vals, o.camera_idx, a, inp.intr_off, b, val);
+            }
+        }
+        let gc_blk = jt_c * (r * wt);
+        for a in 0..6 {
+            out.rhs[c_off + a] += gc_blk[a];
+        }
+        let w_blk = (jt_c * j_pt) * wt;
+        if let Some((_, existing)) = out.w_tmp.iter_mut().find(|(ci, _)| *ci == o.camera_idx) {
+            *existing += w_blk;
+        } else {
+            out.w_tmp.push((o.camera_idx, w_blk));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn eliminate_shared_point(
+        inp: &SharedChunkInputs<'_, C, L>,
+        vi: FixedMatrix<f64, 3, 3>,
+        vig: FixedVector<f64, 3>,
+        wi_k: &[f64; 27],
+        out: &mut ChunkOutputs<'_>,
+    ) {
+        let n_p = inp.optimize_param.len();
+        let mut wk_vi = [0.0_f64; 27];
+        for a in 0..n_p {
+            if !inp.optimize_param[a] {
+                continue;
+            }
+            let (w0, w1, w2) = (wi_k[a * 3], wi_k[a * 3 + 1], wi_k[a * 3 + 2]);
+            out.rhs[inp.intr_off + a] -= w0 * vig[0] + w1 * vig[1] + w2 * vig[2];
+            for col in 0..3 {
+                wk_vi[a * 3 + col] = w0 * vi[(0, col)] + w1 * vi[(1, col)] + w2 * vi[(2, col)];
+            }
+        }
+        for a in 0..n_p {
+            if !inp.optimize_param[a] {
+                continue;
+            }
+            for b in a..n_p {
+                if !inp.optimize_param[b] {
+                    continue;
+                }
+                let val = wk_vi[a * 3] * wi_k[b * 3]
+                    + wk_vi[a * 3 + 1] * wi_k[b * 3 + 1]
+                    + wk_vi[a * 3 + 2] * wi_k[b * 3 + 2];
+                inp.reduced.add_intr_sym(out.vals, inp.intr_off, a, b, -val);
+            }
+        }
+
+        for (ii, &(ci, wi)) in out.w_tmp.iter().enumerate() {
+            let wi_vi = wi * vi;
+            let r_upd = wi * vig;
+            for a in 0..6 {
+                out.rhs[ci * 6 + a] -= r_upd[a];
+            }
+            for a in 0..6 {
+                for b in 0..n_p {
+                    if !inp.optimize_param[b] {
+                        continue;
+                    }
+                    let val = wi_vi[(a, 0)] * wi_k[b * 3]
+                        + wi_vi[(a, 1)] * wi_k[b * 3 + 1]
+                        + wi_vi[(a, 2)] * wi_k[b * 3 + 2];
+                    inp.reduced
+                        .add_cam_intr_sym(out.vals, ci, a, inp.intr_off, b, -val);
+                }
+            }
+            for &(cj, wj) in &out.w_tmp[ii..] {
+                let s_blk = wi_vi * wj.transpose();
+                if ci == cj {
+                    inp.reduced.add_cam_block(out.vals, ci, cj, &s_blk, -1.0);
+                } else {
+                    inp.reduced.add_cam_pair_sym(out.vals, ci, cj, &s_blk, -1.0);
+                }
+            }
+        }
+    }
+
+    /// Assemble shared-intrinsics Schur blocks for point range `out.p_start..out.p_end`.
+    fn assemble_shared_intrinsics_chunk(
+        inp: &SharedChunkInputs<'_, C, L>,
+        out: &mut ChunkOutputs<'_>,
+    ) -> core::result::Result<(), &'static str> {
+        out.vals.fill(0.0);
+        out.u_diag.fill(0.0);
+        out.rhs.fill(0.0);
+        for (local_i, p_idx) in (out.p_start..out.p_end).enumerate() {
+            let slice = &inp.pt_csr.obs[inp.pt_csr.off[p_idx]..inp.pt_csr.off[p_idx + 1]];
+            if slice.is_empty() {
+                out.pt_inv_gp[local_i] = (
+                    FixedMatrix::<f64, 3, 3>::zeros(),
+                    FixedVector::<f64, 3>::zeros(),
+                );
+                continue;
+            }
+            let pw = inp.points[p_idx];
+            let mut pt_acc = (
+                FixedMatrix::<f64, 3, 3>::zeros(),
+                FixedVector::<f64, 3>::zeros(),
+                [0.0_f64; 27],
+            );
+            out.w_tmp.clear();
+            for o in slice {
+                Self::accumulate_shared_obs(inp, o, pw, &mut pt_acc, out)?;
+            }
+            let (mut vp, gp, wi_k) = pt_acc;
+            for i in 0..3 {
+                vp[(i, i)] += inp.lambda * (vp[(i, i)].abs() + 1.0);
+            }
+            let Some(vi) = vp.try_inverse() else {
+                out.pt_inv_gp[local_i] = (
+                    FixedMatrix::<f64, 3, 3>::zeros(),
+                    FixedVector::<f64, 3>::zeros(),
+                );
+                continue;
+            };
+            out.pt_inv_gp[local_i] = (vi, gp);
+            Self::eliminate_shared_point(inp, vi, vi * gp, &wi_k, out);
+        }
+        Ok(())
     }
 
     /// Jointly optimize camera poses, 3-D points, and shared camera intrinsics `cam` (all
@@ -540,6 +1722,9 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
     /// marked `true` in `optimize_param` (length `C::NUM_PARAMS`), enabling e.g. `(f, k1)`
     /// self-calibration while holding principal point `(cx, cy)` fixed.
     ///
+    /// Uses the same parallel, zero-`w_entries`, zero-per-iteration-churn point-bucketed CSR Schur
+    /// engine (and block-sparse CSR solves for `SparseLu`/`IterativePcg`) as pose-only BA.
+    ///
     /// # Errors
     /// Returns [`TheiaError::Numerical`] on invalid lengths, allocation overflow, or projection failure.
     #[allow(clippy::too_many_lines)]
@@ -560,296 +1745,121 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 "BA intrinsic/pose/fixed length mismatch",
             ));
         }
-        let cost_and_rms =
-            |c_model: &C, ps: &[CameraPose], xs: &[Vector3<f64>]| -> Option<(f64, f64)> {
-                if obs.is_empty() {
-                    return None;
-                }
-                let mut robust = 0.0_f64;
-                let mut sq = 0.0_f64;
-                for o in obs {
-                    if o.camera_idx >= ps.len()
-                        || o.point_idx >= xs.len()
-                        || !o.uv.x.is_finite()
-                        || !o.uv.y.is_finite()
-                    {
-                        return None;
-                    }
-                    let p_cam = ps[o.camera_idx].transform_point(xs[o.point_idx]);
-                    let proj = c_model.project(p_cam)?;
-                    let r2 = (o.uv.x - proj.x).powi(2) + (o.uv.y - proj.y).powi(2);
-                    robust += self.loss.cost(r2);
-                    sq += r2;
-                }
-                (robust.is_finite() && sq.is_finite())
-                    .then_some((robust, (sq / obs.len() as f64).sqrt()))
-            };
 
-        let (mut cur_cost, initial_rms_px) = cost_and_rms(cam, poses, points)
+        let (mut cur_cost, initial_rms_px) = self
+            .rms_and_cost_shared(cam, poses, points, obs)
             .ok_or(TheiaError::Numerical("initial BA projection failed"))?;
         let mut cur_rms = initial_rms_px;
         let mut lambda = 1e-3_f64;
         let intr_off = n_cams
             .checked_mul(6)
             .ok_or(TheiaError::Numerical("BA system allocation overflow"))?;
-        let cam_dim = intr_off
-            .checked_add(n_p)
-            .ok_or(TheiaError::Numerical("BA system allocation overflow"))?;
-        let u_len = cam_dim
-            .checked_mul(cam_dim)
-            .ok_or(TheiaError::Numerical("BA system allocation overflow"))?;
         let mut accepted = 0usize;
 
-        let mut w_counts = vec![0usize; n_pts];
-        for o in obs {
-            if !fixed_cameras[o.camera_idx] {
-                w_counts[o.point_idx] += 1;
-            }
-        }
-        let mut w_offsets = vec![0usize; n_pts + 1];
-        for i in 0..n_pts {
-            w_offsets[i + 1] = w_offsets[i] + w_counts[i];
-        }
-        let mut w_entries = Vec::new();
-        w_entries
-            .try_reserve_exact(w_offsets[n_pts])
-            .map_err(|_| TheiaError::Numerical("BA system allocation overflow"))?;
-        w_entries.resize(
-            w_offsets[n_pts],
-            (0usize, FixedMatrix::<f64, 6, 3>::zeros()),
-        );
-        let mut w_len = vec![0usize; n_pts];
-        let mut w_intr = vec![[0.0_f64; 27]; n_pts];
+        let pt_csr = PointObsCsr::build(n_pts, obs)?;
+        let mut reduced =
+            ReducedSchur::new::<S>(n_cams, fixed_cameras, n_p, optimize_param, &pt_csr)?;
+        let cam_dim = reduced.dim();
+        let val_len = reduced.val_len();
 
-        let mut u = Vec::new();
-        u.try_reserve_exact(u_len)
-            .map_err(|_| TheiaError::Numerical("BA system allocation overflow"))?;
-        u.resize(u_len, 0.0_f64);
-        let mut s_mat = Vec::new();
-        s_mat
-            .try_reserve_exact(u_len)
-            .map_err(|_| TheiaError::Numerical("BA system allocation overflow"))?;
-        s_mat.resize(u_len, 0.0_f64);
-        let mut g_c = vec![0.0_f64; cam_dim];
+        let max_chunks_by_mem = (2 * 1024 * 1024 / val_len.max(1)).clamp(1, 8);
+        let n_chunks = if obs.len() >= 2_048 && n_pts >= 64 {
+            max_chunks_by_mem
+        } else {
+            1
+        };
+        let mut chunks = ChunkScratch::build_all(n_pts, n_chunks, val_len, cam_dim)?;
+        let actual_chunks = chunks.len();
+        let pt_chunk_sz = n_pts.div_ceil(actual_chunks).max(1);
+
+        let mut u_diag = vec![0.0_f64; cam_dim];
         let mut rhs = vec![0.0_f64; cam_dim];
-        let mut v = vec![FixedMatrix::<f64, 3, 3>::zeros(); n_pts];
-        let mut g_p = vec![FixedVector::<f64, 3>::zeros(); n_pts];
-        let mut v_inv = vec![FixedMatrix::<f64, 3, 3>::zeros(); n_pts];
         let mut cand_poses = poses.to_vec();
         let mut cand_pts = points.to_vec();
         let mut cur_params = [0.0_f64; 9];
         let mut cand_params = [0.0_f64; 9];
+        let loss = self.loss;
 
         for _ in 0..self.max_iterations {
-            u.fill(0.0);
-            g_c.fill(0.0);
-            v.fill(FixedMatrix::<f64, 3, 3>::zeros());
-            g_p.fill(FixedVector::<f64, 3>::zeros());
-            w_len.fill(0);
-            w_intr.fill([0.0_f64; 27]);
+            let poses_ref: &[CameraPose] = poses;
+            let pts_ref: &[Vector3<f64>] = points;
+            let cam_val = *cam;
 
-            for o in obs {
-                let pose = poses[o.camera_idx];
-                let pw = points[o.point_idx];
-                let p_rot = pose.r * pw;
-                let q = p_rot + pose.t;
-                let proj = cam
-                    .project(q)
-                    .ok_or(TheiaError::Numerical("point behind camera"))?;
-                let (jp, jk_raw) = cam
-                    .project_jacobian(q)
-                    .ok_or(TheiaError::Numerical("jacobian failed"))?;
-                let r = FixedVector::new([o.uv.x - proj.x, o.uv.y - proj.y]);
-                let wt = self.loss.weight(r.norm_squared());
-                let j_pt = jp * pose.r;
-                let jt_p = j_pt.transpose();
-                v[o.point_idx] += (jt_p * j_pt) * wt;
-                g_p[o.point_idx] += jt_p * (r * wt);
-
-                for a in 0..n_p {
-                    if !optimize_param[a] {
-                        continue;
-                    }
-                    let ja0 = jk_raw[a];
-                    let ja1 = jk_raw[n_p + a];
-                    g_c[intr_off + a] += (ja0 * r[0] + ja1 * r[1]) * wt;
-                    for b in a..n_p {
-                        if !optimize_param[b] {
-                            continue;
-                        }
-                        let val = (ja0 * jk_raw[b] + ja1 * jk_raw[n_p + b]) * wt;
-                        u[(intr_off + a) * cam_dim + (intr_off + b)] += val;
-                        if a != b {
-                            u[(intr_off + b) * cam_dim + (intr_off + a)] += val;
-                        }
-                    }
-                    let wi = &mut w_intr[o.point_idx];
-                    for col in 0..3 {
-                        wi[a * 3 + col] += (ja0 * j_pt[(0, col)] + ja1 * j_pt[(1, col)]) * wt;
-                    }
+            let inp = SharedChunkInputs {
+                cam: &cam_val,
+                poses: poses_ref,
+                points: pts_ref,
+                fixed_cameras,
+                optimize_param,
+                intr_off,
+                pt_csr: &pt_csr,
+                reduced: &reduced,
+                loss,
+                lambda,
+            };
+            if actual_chunks == 1 {
+                let c0 = &mut chunks[0];
+                let mut tmp_vals = core::mem::take(&mut c0.vals);
+                if tmp_vals.len() != val_len {
+                    tmp_vals.resize(val_len, 0.0);
                 }
-
-                if fixed_cameras[o.camera_idx] {
-                    continue;
-                }
-                let neg_jp_px = -(jp * FixedMatrix::cross_matrix(p_rot));
-                let mut j_cam = FixedMatrix::<f64, 2, 6>::zeros();
-                for row in 0..2 {
-                    for col in 0..3 {
-                        j_cam[(row, col)] = neg_jp_px[(row, col)];
-                        j_cam[(row, col + 3)] = jp[(row, col)];
-                    }
-                }
-                let jt_c = j_cam.transpose();
-                let u_blk = (jt_c * j_cam) * wt;
-                let c_off = o.camera_idx * 6;
-                for a in 0..6 {
-                    for b in 0..6 {
-                        u[(c_off + a) * cam_dim + (c_off + b)] += u_blk[(a, b)];
-                    }
-                }
-                for a in 0..6 {
-                    for b in 0..n_p {
-                        if !optimize_param[b] {
-                            continue;
-                        }
-                        let val =
-                            (j_cam[(0, a)] * jk_raw[b] + j_cam[(1, a)] * jk_raw[n_p + b]) * wt;
-                        u[(c_off + a) * cam_dim + (intr_off + b)] += val;
-                        u[(intr_off + b) * cam_dim + (c_off + a)] += val;
-                    }
-                }
-                let gc_blk = jt_c * (r * wt);
-                for a in 0..6 {
-                    g_c[c_off + a] += gc_blk[a];
-                }
-                let w_blk = (jt_c * j_pt) * wt;
-                let p_idx = o.point_idx;
-                let start = w_offsets[p_idx];
-                let len = w_len[p_idx];
-                if let Some((_, existing)) = w_entries[start..start + len]
-                    .iter_mut()
-                    .find(|(ci, _)| *ci == o.camera_idx)
-                {
-                    *existing += w_blk;
-                } else {
-                    w_entries[start + len] = (o.camera_idx, w_blk);
-                    w_len[p_idx] = len + 1;
-                }
-            }
-
-            for (ci, &is_fixed) in fixed_cameras.iter().enumerate() {
-                if is_fixed {
-                    for a in 0..6 {
-                        let idx = ci * 6 + a;
-                        u[idx * cam_dim + idx] = 1.0;
-                        g_c[idx] = 0.0;
-                    }
-                } else {
-                    for a in 0..6 {
-                        let idx = ci * 6 + a;
-                        u[idx * cam_dim + idx] += lambda * (u[idx * cam_dim + idx].abs() + 1.0);
-                    }
-                }
-            }
-            for (a, &opt) in optimize_param.iter().enumerate() {
-                let idx = intr_off + a;
-                if opt {
-                    u[idx * cam_dim + idx] += lambda * (u[idx * cam_dim + idx].abs() + 1.0);
-                } else {
-                    u[idx * cam_dim + idx] = 1.0;
-                    g_c[idx] = 0.0;
-                }
-            }
-
-            s_mat.copy_from_slice(&u);
-            rhs.copy_from_slice(&g_c);
-            v_inv.fill(FixedMatrix::<f64, 3, 3>::zeros());
-            for p_idx in 0..n_pts {
-                let mut vp = v[p_idx];
-                for i in 0..3 {
-                    vp[(i, i)] += lambda * (vp[(i, i)].abs() + 1.0);
-                }
-                let Some(vi) = vp.try_inverse() else {
-                    continue;
+                let mut out = ChunkOutputs {
+                    p_start: c0.p_start,
+                    p_end: c0.p_end,
+                    vals: &mut tmp_vals,
+                    u_diag: &mut u_diag,
+                    rhs: &mut rhs,
+                    pt_inv_gp: &mut c0.pt_inv_gp,
+                    w_tmp: &mut c0.w_tmp,
                 };
-                v_inv[p_idx] = vi;
-                let vig = vi * g_p[p_idx];
-                let wi_k = &w_intr[p_idx];
-                let mut wk_vi = [0.0_f64; 27];
-                for a in 0..n_p {
-                    if !optimize_param[a] {
-                        continue;
-                    }
-                    let (w0, w1, w2) = (wi_k[a * 3], wi_k[a * 3 + 1], wi_k[a * 3 + 2]);
-                    rhs[intr_off + a] -= w0 * vig[0] + w1 * vig[1] + w2 * vig[2];
-                    for col in 0..3 {
-                        wk_vi[a * 3 + col] =
-                            w0 * vi[(0, col)] + w1 * vi[(1, col)] + w2 * vi[(2, col)];
-                    }
+                if let Err(msg) = Self::assemble_shared_intrinsics_chunk(&inp, &mut out) {
+                    return Err(TheiaError::Numerical(msg));
                 }
-                for a in 0..n_p {
-                    if !optimize_param[a] {
-                        continue;
-                    }
-                    for b in a..n_p {
-                        if !optimize_param[b] {
-                            continue;
-                        }
-                        let val = wk_vi[a * 3] * wi_k[b * 3]
-                            + wk_vi[a * 3 + 1] * wi_k[b * 3 + 1]
-                            + wk_vi[a * 3 + 2] * wi_k[b * 3 + 2];
-                        s_mat[(intr_off + a) * cam_dim + (intr_off + b)] -= val;
-                        if a != b {
-                            s_mat[(intr_off + b) * cam_dim + (intr_off + a)] -= val;
-                        }
-                    }
+                reduced.values_mut().copy_from_slice(&tmp_vals);
+                c0.vals = tmp_vals;
+            } else {
+                moirai::for_each_chunk_mut_enumerated_with::<moirai::Parallel, _, _>(
+                    &mut chunks,
+                    1,
+                    |_, sl| {
+                        let c = &mut sl[0];
+                        let mut out = c.as_outputs();
+                        c.err = Self::assemble_shared_intrinsics_chunk(&inp, &mut out).err();
+                    },
+                );
+                if let Some(msg) = chunks.iter().find_map(|c| c.err) {
+                    return Err(TheiaError::Numerical(msg));
                 }
-
-                let len_p = w_len[p_idx];
-                let slice = &w_entries[w_offsets[p_idx]..w_offsets[p_idx] + len_p];
-                for (ii, &(ci, wi)) in slice.iter().enumerate() {
-                    let wi_vi = wi * vi;
-                    let r_upd = wi * vig;
-                    for a in 0..6 {
-                        rhs[ci * 6 + a] -= r_upd[a];
+                let dst_vals = reduced.values_mut();
+                dst_vals.fill(0.0);
+                u_diag.fill(0.0);
+                rhs.fill(0.0);
+                for c in &chunks {
+                    for (dst, &src) in dst_vals.iter_mut().zip(&c.vals) {
+                        *dst += src;
                     }
-                    for a in 0..6 {
-                        for b in 0..n_p {
-                            if !optimize_param[b] {
-                                continue;
-                            }
-                            let val = wi_vi[(a, 0)] * wi_k[b * 3]
-                                + wi_vi[(a, 1)] * wi_k[b * 3 + 1]
-                                + wi_vi[(a, 2)] * wi_k[b * 3 + 2];
-                            s_mat[(ci * 6 + a) * cam_dim + (intr_off + b)] -= val;
-                            s_mat[(intr_off + b) * cam_dim + (ci * 6 + a)] -= val;
-                        }
+                    for (dst, &src) in u_diag.iter_mut().zip(&c.u_diag) {
+                        *dst += src;
                     }
-                    for &(cj, wj) in &slice[ii..] {
-                        let s_blk = wi_vi * wj.transpose();
-                        if ci == cj {
-                            for a in 0..6 {
-                                for b in 0..6 {
-                                    s_mat[(ci * 6 + a) * cam_dim + (cj * 6 + b)] -= s_blk[(a, b)];
-                                }
-                            }
-                        } else {
-                            for a in 0..6 {
-                                for b in 0..6 {
-                                    let val = s_blk[(a, b)];
-                                    s_mat[(ci * 6 + a) * cam_dim + (cj * 6 + b)] -= val;
-                                    s_mat[(cj * 6 + b) * cam_dim + (ci * 6 + a)] -= val;
-                                }
-                            }
-                        }
+                    for (dst, &src) in rhs.iter_mut().zip(&c.rhs) {
+                        *dst += src;
                     }
                 }
             }
 
-            let Some(dc) = self
-                .solver
-                .solve_reduced(cam_dim, &s_mat, &rhs)
+            reduced.apply_damping_and_fixed(
+                &DampingSpec {
+                    fixed_cameras,
+                    intr_off,
+                    optimize_param,
+                    u_diag: &u_diag,
+                    lambda,
+                },
+                &mut rhs,
+            );
+
+            let Some(dc) = reduced
+                .solve(&self.solver, &rhs)
                 .filter(|v| v.iter().all(|x| x.is_finite()))
             else {
                 lambda = (lambda * 10.0).min(1e9);
@@ -880,40 +1890,77 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                     p.t + Vector3::new(dc[off + 3], dc[off + 4], dc[off + 5]),
                 );
             }
-            cand_pts.copy_from_slice(points);
-            let mut dp_sq = 0.0_f64;
-            for (p_idx, pt) in cand_pts.iter_mut().enumerate() {
-                let mut sum = g_p[p_idx];
-                let start = w_offsets[p_idx];
-                for &(ci, wi) in &w_entries[start..start + w_len[p_idx]] {
-                    let off = ci * 6;
-                    let dcv = FixedVector::new([
-                        dc[off],
-                        dc[off + 1],
-                        dc[off + 2],
-                        dc[off + 3],
-                        dc[off + 4],
-                        dc[off + 5],
-                    ]);
-                    sum -= wi.transpose() * dcv;
-                }
-                let wi_k = &w_intr[p_idx];
-                for a in 0..n_p {
-                    if !optimize_param[a] {
+
+            // Matrix-free in-place parallel back-substitution including shared-intrinsics term:
+            //   W_{o,p}^T dc_i + W_{k,p}^T dk = wt * J_pt^T * (J_cam * dc_i + J_k * dk)
+            let dc_ref: &[f64] = &dc;
+            let chunks_ref: &[ChunkScratch] = &chunks;
+            let pt_csr_ref: &PointObsCsr = &pt_csr;
+            let update_chunk = |ci: usize, out_slice: &mut [Vector3<f64>]| {
+                let c = &chunks_ref[ci];
+                for (local_i, dst) in out_slice.iter_mut().enumerate() {
+                    let p_idx = c.p_start + local_i;
+                    let pw = pts_ref[p_idx];
+                    let slice = &pt_csr_ref.obs[pt_csr_ref.off[p_idx]..pt_csr_ref.off[p_idx + 1]];
+                    if slice.is_empty() {
+                        *dst = pw;
                         continue;
                     }
-                    let dk = dc[intr_off + a];
-                    sum[0] -= wi_k[a * 3] * dk;
-                    sum[1] -= wi_k[a * 3 + 1] * dk;
-                    sum[2] -= wi_k[a * 3 + 2] * dk;
+                    let (vi, mut sum) = c.pt_inv_gp[local_i];
+                    for o in slice {
+                        let pose = poses_ref[o.camera_idx];
+                        let p_rot = pose.r * pw;
+                        let q = p_rot + pose.t;
+                        let (Some(proj), Some((jp, jk_raw))) =
+                            (cam_val.project(q), cam_val.project_jacobian(q))
+                        else {
+                            continue;
+                        };
+                        let r2 = (o.uv.x - proj.x).powi(2) + (o.uv.y - proj.y).powi(2);
+                        let wt = loss.weight(r2);
+                        let (mut jdc0, mut jdc1) = (0.0_f64, 0.0_f64);
+                        if !fixed_cameras[o.camera_idx] {
+                            let off = o.camera_idx * 6;
+                            let dw = Vector3::new(dc_ref[off], dc_ref[off + 1], dc_ref[off + 2]);
+                            let dt =
+                                Vector3::new(dc_ref[off + 3], dc_ref[off + 4], dc_ref[off + 5]);
+                            let dq = dw.cross(p_rot) + dt;
+                            jdc0 += jp[(0, 0)] * dq.x + jp[(0, 1)] * dq.y + jp[(0, 2)] * dq.z;
+                            jdc1 += jp[(1, 0)] * dq.x + jp[(1, 1)] * dq.y + jp[(1, 2)] * dq.z;
+                        }
+                        for a in 0..n_p {
+                            if optimize_param[a] {
+                                let dk = dc_ref[intr_off + a];
+                                jdc0 += jk_raw[a] * dk;
+                                jdc1 += jk_raw[n_p + a] * dk;
+                            }
+                        }
+                        let j_pt = jp * pose.r;
+                        sum -= j_pt.transpose() * (FixedVector::new([jdc0, jdc1]) * wt);
+                    }
+                    let dp = vi * sum;
+                    *dst = pw + Vector3::new(dp[0], dp[1], dp[2]);
                 }
-                let dp = v_inv[p_idx] * sum;
-                dp_sq += dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2];
-                *pt += Vector3::new(dp[0], dp[1], dp[2]);
+            };
+            if actual_chunks == 1 {
+                update_chunk(0, &mut cand_pts);
+            } else {
+                moirai::for_each_chunk_mut_enumerated_with::<moirai::Parallel, _, _>(
+                    &mut cand_pts,
+                    pt_chunk_sz,
+                    update_chunk,
+                );
             }
-            if let Some((new_cost, new_rms)) = cost_and_rms(&cand_cam, &cand_poses, &cand_pts)
+
+            if let Some((new_cost, new_rms)) =
+                self.rms_and_cost_shared(&cand_cam, &cand_poses, &cand_pts, obs)
                 && new_cost < cur_cost
             {
+                let dp_sq: f64 = cand_pts
+                    .iter()
+                    .zip(points.iter())
+                    .map(|(a, b)| (*a - *b).norm_squared())
+                    .sum();
                 *cam = cand_cam;
                 poses.copy_from_slice(&cand_poses);
                 points.copy_from_slice(&cand_pts);
@@ -941,7 +1988,7 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use theia_core::{HuberLoss, SimpleRadial};
+    use theia_core::{HuberLoss, Pinhole, SimpleRadial};
 
     #[test]
     fn all_three_monomorphized_schur_solvers_converge_identically() {
@@ -1055,11 +2102,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn joint_intrinsic_ba_self_calibrates_simple_radial_and_brown_conrady() {
-        use theia_core::BrownConrady;
-        let gt_cam = SimpleRadial::try_new(1200.0, 640.0, 480.0, -0.08).unwrap();
-        let mut poses = vec![
+    fn make_self_cal_rig() -> (Vec<CameraPose>, Vec<Vector3<f64>>) {
+        let poses = vec![
             CameraPose::identity(),
             CameraPose::new(
                 so3_exp(Vector3::new(0.04, -0.25, 0.02)),
@@ -1081,10 +2125,18 @@ mod tests {
                 pts.push(Vector3::new(f64::from(ix) * 0.65, f64::from(iy) * 0.55, z));
             }
         }
+        (poses, pts)
+    }
+
+    fn project_rig_obs<C: CameraModel<f64>>(
+        cam: &C,
+        poses: &[CameraPose],
+        pts: &[Vector3<f64>],
+    ) -> Vec<BaObservation> {
         let mut obs = Vec::new();
         for (ci, p) in poses.iter().enumerate() {
             for (pi, &x) in pts.iter().enumerate() {
-                if let Some(uv) = gt_cam.project(p.transform_point(x)) {
+                if let Some(uv) = cam.project(p.transform_point(x)) {
                     obs.push(BaObservation {
                         camera_idx: ci,
                         point_idx: pi,
@@ -1093,45 +2145,78 @@ mod tests {
                 }
             }
         }
-        let mut est_cam = SimpleRadial::try_new(1080.0, 640.0, 480.0, 0.0).unwrap();
+        obs
+    }
+
+    #[test]
+    fn joint_intrinsic_ba_self_calibrates_simple_radial() {
+        let gt_cam = SimpleRadial::try_new(1200.0, 640.0, 480.0, -0.08).unwrap();
+        let (poses_init, pts_init) = make_self_cal_rig();
+        let obs = project_rig_obs(&gt_cam, &poses_init, &pts_init);
         let fixed = [true, false, false, false];
         let mask = [true, false, false, true];
-        let rep = BundleAdjuster::new(HuberLoss { delta: 5.0 }, DenseCholesky, 30)
-            .optimize_shared_intrinsics_masked(
-                &mut est_cam,
-                &mut poses,
-                &mut pts,
-                &obs,
-                &fixed,
-                &mask,
-            )
-            .unwrap();
-        assert!(rep.final_rms_px < 0.05, "rms={}", rep.final_rms_px);
-        assert!(
-            (est_cam.f - 1200.0).abs() < 2.0,
-            "expected f~1200, got {}",
-            est_cam.f
-        );
-        assert!(
-            (est_cam.k1 - (-0.08)).abs() < 0.01,
-            "expected k1~-0.08, got {}",
-            est_cam.k1
-        );
+        for solver_kind in 0..3 {
+            let mut est_cam = SimpleRadial::try_new(1080.0, 640.0, 480.0, 0.0).unwrap();
+            let mut poses = poses_init.clone();
+            let mut pts = pts_init.clone();
+            let rep = match solver_kind {
+                0 => BundleAdjuster::new(HuberLoss { delta: 5.0 }, DenseCholesky, 30)
+                    .optimize_shared_intrinsics_masked(
+                        &mut est_cam,
+                        &mut poses,
+                        &mut pts,
+                        &obs,
+                        &fixed,
+                        &mask,
+                    )
+                    .unwrap(),
+                1 => BundleAdjuster::new(HuberLoss { delta: 5.0 }, SparseLu, 30)
+                    .optimize_shared_intrinsics_masked(
+                        &mut est_cam,
+                        &mut poses,
+                        &mut pts,
+                        &obs,
+                        &fixed,
+                        &mask,
+                    )
+                    .unwrap(),
+                _ => BundleAdjuster::new(HuberLoss { delta: 5.0 }, IterativePcg::default(), 30)
+                    .optimize_shared_intrinsics_masked(
+                        &mut est_cam,
+                        &mut poses,
+                        &mut pts,
+                        &obs,
+                        &fixed,
+                        &mask,
+                    )
+                    .unwrap(),
+            };
+            assert!(
+                rep.final_rms_px < 0.05,
+                "solver={solver_kind} rms={}",
+                rep.final_rms_px
+            );
+            assert!(
+                (est_cam.f - 1200.0).abs() < 2.0,
+                "solver={solver_kind} expected f~1200, got {}",
+                est_cam.f
+            );
+            assert!(
+                (est_cam.k1 - (-0.08)).abs() < 0.01,
+                "solver={solver_kind} expected k1~-0.08, got {}",
+                est_cam.k1
+            );
+        }
+    }
 
+    #[test]
+    fn joint_intrinsic_ba_self_calibrates_brown_conrady() {
+        use theia_core::BrownConrady;
         let gt_bc =
             BrownConrady::try_new(950.0, 955.0, 512.0, 384.0, -0.06, 0.02, 0.0, 0.0, 0.0).unwrap();
-        let mut bc_obs = Vec::new();
-        for (ci, p) in poses.iter().enumerate() {
-            for (pi, &x) in pts.iter().enumerate() {
-                if let Some(uv) = gt_bc.project(p.transform_point(x)) {
-                    bc_obs.push(BaObservation {
-                        camera_idx: ci,
-                        point_idx: pi,
-                        uv: Vector2::new(uv.x, uv.y),
-                    });
-                }
-            }
-        }
+        let (mut poses, mut pts) = make_self_cal_rig();
+        let bc_obs = project_rig_obs(&gt_bc, &poses, &pts);
+        let fixed = [true, false, false, false];
         let mut est_bc =
             BrownConrady::try_new(880.0, 890.0, 512.0, 384.0, 0.0, 0.0, 0.0, 0.0, 0.0).unwrap();
         let bc_mask = [true, true, false, false, true, true, false, false, false];
@@ -1146,5 +2231,162 @@ mod tests {
             )
             .unwrap();
         assert!(bc_rep.final_rms_px < 0.1, "bc rms={}", bc_rep.final_rms_px);
+    }
+
+    #[test]
+    fn fixed_camera_only_points_are_refined_during_ba() {
+        let cam = Pinhole::try_new(800.0, 800.0, 320.0, 240.0).unwrap();
+        let poses = [
+            CameraPose::identity(),
+            CameraPose::new(
+                so3_exp(Vector3::new(0.0, -0.18, 0.0)),
+                Vector3::new(-0.9, 0.0, 0.1),
+            ),
+        ];
+        let gt_pts = [
+            Vector3::new(-0.6, -0.4, 4.0),
+            Vector3::new(0.7, 0.5, 4.5),
+            Vector3::new(0.1, -0.3, 3.8),
+        ];
+        let mut obs = Vec::new();
+        for (ci, p) in poses.iter().enumerate() {
+            for (pi, &pt) in gt_pts.iter().enumerate() {
+                let uv = cam.project(p.transform_point(pt)).unwrap();
+                obs.push(BaObservation {
+                    camera_idx: ci,
+                    point_idx: pi,
+                    uv: Vector2::new(uv.x, uv.y),
+                });
+            }
+        }
+        let mut p_arr = poses;
+        let mut noisy_pts: Vec<_> = gt_pts
+            .iter()
+            .map(|&p| p + Vector3::new(0.12, -0.09, 0.15))
+            .collect();
+        // Both cameras are fixed: points observed only by fixed cameras MUST still converge!
+        let rep = BundleAdjuster::new(HuberLoss { delta: 4.0 }, DenseCholesky, 25)
+            .optimize_with_fixed_cameras(&cam, &mut p_arr, &mut noisy_pts, &obs, &[true, true])
+            .unwrap();
+        assert!(rep.final_rms_px < 1e-5, "rms={}", rep.final_rms_px);
+        for (est, gt) in noisy_pts.iter().zip(&gt_pts) {
+            assert!((*est - *gt).norm() < 1e-4, "err={}", (*est - *gt).norm());
+        }
+        // Verify sparse CSR path also refines fixed-camera-only points identically.
+        let mut p_arr_sp = poses;
+        let mut noisy_pts_sp: Vec<_> = gt_pts
+            .iter()
+            .map(|&p| p + Vector3::new(0.12, -0.09, 0.15))
+            .collect();
+        let rep_sp = BundleAdjuster::new(HuberLoss { delta: 4.0 }, SparseLu, 25)
+            .optimize_with_fixed_cameras(
+                &cam,
+                &mut p_arr_sp,
+                &mut noisy_pts_sp,
+                &obs,
+                &[true, true],
+            )
+            .unwrap();
+        assert!(
+            rep_sp.final_rms_px < 1e-5,
+            "sparse rms={}",
+            rep_sp.final_rms_px
+        );
+    }
+
+    #[test]
+    fn sparse_csr_ring_ba_converges_cleanly_on_many_cameras() {
+        // 36-camera sparse ring (each 3-D point observed by only 3 adjacent cameras -> ~15% CSR density).
+        let cam = Pinhole::try_new(700.0, 700.0, 320.0, 240.0).unwrap();
+        let n_cams = 36usize;
+        let radius = 5.0_f64;
+        let mut gt_poses = Vec::with_capacity(n_cams);
+        for ci in 0..n_cams {
+            let theta = 2.0 * core::f64::consts::PI * (ci as f64) / (n_cams as f64);
+            let center = Vector3::new(radius * theta.cos(), 0.0, radius * theta.sin());
+            let fwd = (-center).normalize();
+            let up_ref = Vector3::new(0.0, -1.0, 0.0);
+            let right = up_ref.cross(fwd).normalize();
+            let down = fwd.cross(right);
+            let r = FixedMatrix::from_rows([
+                [right.x, right.y, right.z],
+                [down.x, down.y, down.z],
+                [fwd.x, fwd.y, fwd.z],
+            ]);
+            gt_poses.push(CameraPose::new(r, -(r * center)));
+        }
+        let mut gt_pts = Vec::new();
+        let mut obs = Vec::new();
+        for ci in 0..n_cams {
+            let theta = 2.0 * core::f64::consts::PI * (ci as f64) / (n_cams as f64);
+            for k in 0..4 {
+                let r_pt = 0.8 + 0.25 * f64::from(k);
+                let y_pt = -0.6 + 0.4 * f64::from(k);
+                let a = theta + 0.06 * f64::from(k - 1);
+                let pw = Vector3::new(r_pt * a.cos(), y_pt, r_pt * a.sin());
+                let pi = gt_pts.len();
+                let mut vis = Vec::new();
+                for off in [n_cams - 1, 0, 1] {
+                    let cj = (ci + off) % n_cams;
+                    if let Some(uv) = cam.project(gt_poses[cj].transform_point(pw)) {
+                        vis.push((cj, uv));
+                    }
+                }
+                if vis.len() >= 2 {
+                    gt_pts.push(pw);
+                    for (cj, uv) in vis {
+                        obs.push(BaObservation {
+                            camera_idx: cj,
+                            point_idx: pi,
+                            uv: Vector2::new(uv.x, uv.y),
+                        });
+                    }
+                }
+            }
+        }
+        let mut fixed = vec![false; n_cams];
+        fixed[0] = true;
+        fixed[1] = true;
+        let noisy_poses: Vec<CameraPose> = gt_poses
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if fixed[i] {
+                    *p
+                } else {
+                    CameraPose::new(
+                        so3_exp(Vector3::new(0.005, -0.005, 0.004)) * p.r,
+                        p.t + Vector3::new(0.02 * (i as f64).sin(), 0.015, -0.02),
+                    )
+                }
+            })
+            .collect();
+        let noisy_pts: Vec<Vector3<f64>> = gt_pts
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| p + Vector3::new(0.02 * (i as f64).cos(), -0.015, 0.02))
+            .collect();
+
+        let mut p_lu = noisy_poses.clone();
+        let mut x_lu = noisy_pts.clone();
+        let rep_lu = BundleAdjuster::new(HuberLoss { delta: 4.0 }, SparseLu, 20)
+            .optimize_with_fixed_cameras(&cam, &mut p_lu, &mut x_lu, &obs, &fixed)
+            .unwrap();
+        assert!(
+            rep_lu.final_rms_px < 1e-4,
+            "SparseLu rms={}",
+            rep_lu.final_rms_px
+        );
+
+        let mut p_pcg = noisy_poses;
+        let mut x_pcg = noisy_pts;
+        let rep_pcg = BundleAdjuster::new(HuberLoss { delta: 4.0 }, IterativePcg::default(), 20)
+            .optimize_with_fixed_cameras(&cam, &mut p_pcg, &mut x_pcg, &obs, &fixed)
+            .unwrap();
+        assert!(
+            rep_pcg.final_rms_px < 1e-3,
+            "IterativePcg rms={}",
+            rep_pcg.final_rms_px
+        );
     }
 }
