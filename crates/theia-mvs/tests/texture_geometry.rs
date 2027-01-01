@@ -192,3 +192,6 @@ fn invalid_uv_corner_is_rejected_by_both_kernels_and_export() {
         assert!(matches!(error,TheiaError::Numerical(msg) if msg.contains("face_uvs")));
     }
 }
+
+#[path = "texture_geometry/visibility.rs"]
+mod visibility;
