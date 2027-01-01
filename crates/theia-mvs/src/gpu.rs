@@ -635,41 +635,43 @@ fn eval_source_score(
 }
 ";
 
-/// Pass-2 COLMAP geometric-consistency score evaluator (`@binding(7)` `src_depths`).
+/// Pass-2 COLMAP geometric-consistency score evaluator using host-precomputed exact `f64`
+/// back-projection lookup (`@binding(7)` `src_back_uvs`, zero `unproject_cam_z1` in shader).
 const WGSL_PM_SCORE_GC: &str = r"
-@group(0) @binding(7) var<storage, read> src_depths: array<f32>;
+@group(0) @binding(7) var<storage, read> src_back_uvs: array<vec2<f32>>;
 
-fn sample_src_depth(depth_off: u32, w: u32, h: u32, x: f32, y: f32) -> vec2<f32> {
-    if (w == 0u || h == 0u || !(x >= 0.0 && y >= 0.0)) {
-        return vec2<f32>(0.0, 0.0);
+fn sample_src_back_uv(off: u32, w: u32, h: u32, x: f32, y: f32) -> vec3<f32> {
+    if (off == 0xFFFFFFFFu || w == 0u || h == 0u || !(x >= 0.0 && y >= 0.0)) {
+        return vec3<f32>(0.0, 0.0, 0.0);
     }
     let wf = f32(w - 1u);
     let hf = f32(h - 1u);
     if (x > wf || y > hf) {
-        return vec2<f32>(0.0, 0.0);
+        return vec3<f32>(0.0, 0.0, 0.0);
     }
     let x0 = u32(floor(x));
     let y0 = u32(floor(y));
     let x1 = min(x0 + 1u, w - 1u);
     let y1 = min(y0 + 1u, h - 1u);
-    let d00 = src_depths[depth_off + y0 * w + x0];
-    let d10 = src_depths[depth_off + y0 * w + x1];
-    let d01 = src_depths[depth_off + y1 * w + x0];
-    let d11 = src_depths[depth_off + y1 * w + x1];
-    if (d00 > 0.0 && d10 > 0.0 && d01 > 0.0 && d11 > 0.0) {
+    let p00 = src_back_uvs[off + y0 * w + x0];
+    let p10 = src_back_uvs[off + y0 * w + x1];
+    let p01 = src_back_uvs[off + y1 * w + x0];
+    let p11 = src_back_uvs[off + y1 * w + x1];
+    if (p00.x > -1e8 && p10.x > -1e8 && p01.x > -1e8 && p11.x > -1e8) {
         let fx = x - f32(x0);
         let fy = y - f32(y0);
-        let top = d00 * (1.0 - fx) + d10 * fx;
-        let bot = d01 * (1.0 - fx) + d11 * fx;
-        return vec2<f32>(top * (1.0 - fy) + bot * fy, 1.0);
+        let top = p00 * (1.0 - fx) + p10 * fx;
+        let bot = p01 * (1.0 - fx) + p11 * fx;
+        let uv = top * (1.0 - fy) + bot * fy;
+        return vec3<f32>(uv.x, uv.y, 1.0);
     }
     let nx = u32(clamp(round(x), 0.0, wf));
     let ny = u32(clamp(round(y), 0.0, hf));
-    let dn = src_depths[depth_off + ny * w + nx];
-    if (dn > 0.0) {
-        return vec2<f32>(dn, 1.0);
+    let pn = src_back_uvs[off + ny * w + nx];
+    if (pn.x > -1e8) {
+        return vec3<f32>(pn.x, pn.y, 1.0);
     }
-    return vec2<f32>(0.0, 0.0);
+    return vec3<f32>(0.0, 0.0, 0.0);
 }
 
 fn eval_source_score(
@@ -700,24 +702,10 @@ fn eval_source_score(
     var err = max_reproj;
     let uv_s = project_cam(params.cam, p_src);
     if (uv_s.z > 0.5) {
-        let ds = sample_src_depth(sv.dims_off.w, sv.dims_off.x, sv.dims_off.y, uv_s.x, uv_s.y);
-        if (ds.y > 0.5) {
-            let ray_s = unproject_cam_z1(params.cam, uv_s.x, uv_s.y);
-            if (ray_s.w > 0.5) {
-                let p_s = ray_s.xyz * ds.x;
-                let q = p_s - vec3<f32>(sv.rel_r_row0_tx.w, sv.rel_r_row1_ty.w, sv.rel_r_row2_tz.w);
-                let p_back = vec3<f32>(
-                    sv.rel_r_row0_tx.x * q.x + sv.rel_r_row1_ty.x * q.y + sv.rel_r_row2_tz.x * q.z,
-                    sv.rel_r_row0_tx.y * q.x + sv.rel_r_row1_ty.y * q.y + sv.rel_r_row2_tz.y * q.z,
-                    sv.rel_r_row0_tx.z * q.x + sv.rel_r_row1_ty.z * q.y + sv.rel_r_row2_tz.z * q.z
-                );
-                let uv_b = project_cam(params.cam, p_back);
-                if (uv_b.z > 0.5) {
-                    let dx = uv_b.x - f32(cx);
-                    let dy = uv_b.y - f32(cy);
-                    err = min(sqrt(dx * dx + dy * dy), max_reproj);
-                }
-            }
+        let uv_b = sample_src_back_uv(sv.dims_off.w, sv.dims_off.x, sv.dims_off.y, uv_s.x, uv_s.y);
+        if (uv_b.z > 0.5) {
+            let diff = uv_b.xy - vec2<f32>(f32(cx), f32(cy));
+            err = min(length(diff), max_reproj);
         }
     }
     return vec2<f32>(photo.x - gc_w * err, 1.0);
@@ -915,7 +903,7 @@ fn pm_photo_wgsl() -> String {
 
 fn pm_gc_wgsl() -> String {
     format!(
-        "{WGSL_COMMON_PROJECT}\n{WGSL_COMMON_UNPROJECT}\n{WGSL_PATCHMATCH_COMMON}\n{WGSL_PM_SCORE_GC}\n{WGSL_PATCHMATCH_KERNELS}"
+        "{WGSL_COMMON_PROJECT}\n{WGSL_PATCHMATCH_COMMON}\n{WGSL_PM_SCORE_GC}\n{WGSL_PATCHMATCH_KERNELS}"
     )
 }
 
@@ -1201,7 +1189,7 @@ struct GpuPmSlabCache {
     src_buf: Option<(WgpuBuffer<u32>, usize)>,
     meta_buf: Option<(WgpuBuffer<GpuSourceMeta>, usize)>,
     ray_buf: Option<(WgpuBuffer<[f32; 4]>, usize)>,
-    src_depth_buf: Option<(WgpuBuffer<f32>, usize)>,
+    src_back_uv_buf: Option<(WgpuBuffer<[f32; 2]>, usize)>,
     state_a: Option<(WgpuBuffer<GpuPlaneState>, usize)>,
     state_b: Option<(WgpuBuffer<GpuPlaneState>, usize)>,
     bg_ba: Option<wgpu::BindGroup>,
@@ -1260,7 +1248,7 @@ struct GpuMvsHostScratch {
     rays: Vec<[f32; 4]>,
     ref_packed: Vec<u32>,
     src_packed: Vec<u32>,
-    src_depths: Vec<f32>,
+    src_back_uvs: Vec<[f32; 2]>,
     init_states: Vec<GpuPlaneState>,
     src_metas: Vec<GpuSourceMeta>,
     step_uniforms: Vec<PatchMatchUniforms>,
@@ -1694,7 +1682,7 @@ impl GpuMvsContext {
             rays,
             ref_packed,
             src_packed,
-            src_depths,
+            src_back_uvs,
             init_states,
             src_metas,
             step_uniforms,
@@ -1746,10 +1734,11 @@ impl GpuMvsContext {
             .sum();
         src_packed.clear();
         src_packed.reserve(total_src_words.max(1));
-        src_depths.clear();
-        if gc_weight > 0.0 {
+        let use_gc = gc_weight > 0.0;
+        src_back_uvs.clear();
+        if use_gc {
             let total_d: usize = sources.iter().map(|(_, d)| d.map_or(0, <[f32]>::len)).sum();
-            src_depths.reserve(total_d.max(1));
+            src_back_uvs.reserve(total_d.max(1));
         }
         src_metas.clear();
         src_metas.reserve(sources.len());
@@ -1757,20 +1746,46 @@ impl GpuMvsContext {
             let byte_off = u32::try_from(src_packed.len() * 4)
                 .map_err(|_| TheiaError::Numerical("GPU source image buffer overflow"))?;
             pack_u8_to_u32(sv.image.as_raw(), src_packed);
-            let depth_off = if gc_weight > 0.0 {
-                let off = u32::try_from(src_depths.len())
-                    .map_err(|_| TheiaError::Numerical("GPU source depth buffer overflow"))?;
-                if let Some(d_slice) = opt_depth {
-                    for &d in *d_slice {
-                        src_depths.push(if d.is_finite() && d > 0.0 { d } else { -1.0 });
-                    }
-                }
-                off
-            } else {
-                0
-            };
             let rel_r = sv.pose.r * ref_pose.r.transpose();
             let rel_t = sv.pose.t - rel_r * ref_pose.t;
+            let back_off = if use_gc {
+                if let Some(d_slice) = opt_depth {
+                    let off = u32::try_from(src_back_uvs.len())
+                        .map_err(|_| TheiaError::Numerical("GPU source back-UV buffer overflow"))?;
+                    let sw = sv.image.width() as usize;
+                    let sh = sv.image.height() as usize;
+                    let rel_r_t = rel_r.transpose();
+                    for sy in 0..sh {
+                        let yf = sy as f64;
+                        let row = sy * sw;
+                        for sx in 0..sw {
+                            let d_src = d_slice[row + sx];
+                            let mut uv_out = [-1e9_f32, -1e9_f32];
+                            if d_src.is_finite()
+                                && d_src > 0.0
+                                && let Some(ray_s) = cam.unproject(Point2::new(sx as f64, yf))
+                                && ray_s.z.is_finite()
+                                && ray_s.z > 1e-6
+                            {
+                                let p_s = ray_s * (f64::from(d_src) / ray_s.z);
+                                let p_back = rel_r_t * (p_s - rel_t);
+                                if let Some(uv_b) = cam.project(p_back)
+                                    && uv_b.x.is_finite()
+                                    && uv_b.y.is_finite()
+                                {
+                                    uv_out = [uv_b.x as f32, uv_b.y as f32];
+                                }
+                            }
+                            src_back_uvs.push(uv_out);
+                        }
+                    }
+                    off
+                } else {
+                    u32::MAX
+                }
+            } else {
+                u32::MAX
+            };
             src_metas.push(GpuSourceMeta {
                 rel_r_row0_tx: [
                     rel_r[(0, 0)] as f32,
@@ -1790,17 +1805,16 @@ impl GpuMvsContext {
                     rel_r[(2, 2)] as f32,
                     rel_t.z as f32,
                 ],
-                dims_off: [sv.image.width(), sv.image.height(), byte_off, depth_off],
+                dims_off: [sv.image.width(), sv.image.height(), byte_off, back_off],
             });
         }
         if src_packed.is_empty() {
             src_packed.push(0);
         }
-        if src_depths.is_empty() {
-            src_depths.push(-1.0);
+        if src_back_uvs.is_empty() {
+            src_back_uvs.push([-1e9_f32, -1e9_f32]);
         }
 
-        let use_gc = gc_weight > 0.0;
         let mut dirty_bg = false;
         dirty_bg |= ensure_upload_slab(&self.device, &mut pm_slabs.ref_buf, ref_packed)?;
         dirty_bg |= ensure_upload_slab(&self.device, &mut pm_slabs.src_buf, src_packed)?;
@@ -1809,7 +1823,7 @@ impl GpuMvsContext {
         let mut dirty_gc_bg = dirty_bg;
         if use_gc {
             dirty_gc_bg |=
-                ensure_upload_slab(&self.device, &mut pm_slabs.src_depth_buf, src_depths)?;
+                ensure_upload_slab(&self.device, &mut pm_slabs.src_back_uv_buf, src_back_uvs)?;
         }
         let state_dirty = ensure_state_slab(&self.device, &mut pm_slabs.state_a, n_pix)?
             | ensure_state_slab(&self.device, &mut pm_slabs.state_b, n_pix)?;
@@ -1947,8 +1961,10 @@ impl GpuMvsContext {
 
         if use_gc {
             let (gc_layout, gc_init_pipe, gc_step_pipe) = self.ensure_pm_gc_pipelines()?;
-            let Some((src_depth_buf, _)) = pm_slabs.src_depth_buf.as_ref() else {
-                return Err(TheiaError::Numerical("PatchMatch src_depth buffer missing"));
+            let Some((src_back_uv_buf, _)) = pm_slabs.src_back_uv_buf.as_ref() else {
+                return Err(TheiaError::Numerical(
+                    "PatchMatch src_back_uv buffer missing",
+                ));
             };
             if pm_slabs.bg_gc_ba.is_none() || pm_slabs.bg_gc_ab.is_none() {
                 let make_gc_bg =
@@ -1997,7 +2013,7 @@ impl GpuMvsContext {
                                     },
                                     wgpu::BindGroupEntry {
                                         binding: 7,
-                                        resource: src_depth_buf.logical_binding(),
+                                        resource: src_back_uv_buf.logical_binding(),
                                     },
                                 ],
                             })
@@ -2010,15 +2026,15 @@ impl GpuMvsContext {
             else {
                 return Err(TheiaError::Numerical("PatchMatch GC bind groups missing"));
             };
-            // Submit init and each iteration separately so DX12 WARP never hits wait deadline.
-            let mut enc =
+            // Single-encoder batched submit (matches Pass-1 now that `unproject_cam_z1` is gone).
+            let mut encoder =
                 self.device
                     .inner()
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("theia-mvs-pm-gc-init-encoder"),
+                        label: Some("theia-mvs-pm-gc-encoder"),
                     });
             {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("theia-mvs-pm-gc-init-pass"),
                     timestamp_writes: None,
                 });
@@ -2026,30 +2042,20 @@ impl GpuMvsContext {
                 pass.set_bind_group(0, bg_ba, &[0]);
                 pass.dispatch_workgroups(gx, gy, 1);
             }
-            self.device.queue().submit(Some(enc.finish()));
-            for step_base in (1..total_steps).step_by(2) {
-                let mut enc =
-                    self.device
-                        .inner()
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("theia-mvs-pm-gc-iter-encoder"),
-                        });
-                for step_idx in step_base..(step_base + 2).min(total_steps) {
-                    let dyn_off =
-                        u32::try_from(step_idx * self.uniform_stride_pm).map_err(|_| {
-                            TheiaError::Numerical("PatchMatch uniform dynamic offset overflow")
-                        })?;
-                    let bg = if step_idx % 2 == 1 { bg_ab } else { bg_ba };
-                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("theia-mvs-pm-gc-step-pass"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(gc_step_pipe);
-                    pass.set_bind_group(0, bg, &[dyn_off]);
-                    pass.dispatch_workgroups(gx, gy, 1);
-                }
-                self.device.queue().submit(Some(enc.finish()));
+            for step_idx in 1..total_steps {
+                let dyn_off = u32::try_from(step_idx * self.uniform_stride_pm).map_err(|_| {
+                    TheiaError::Numerical("PatchMatch uniform dynamic offset overflow")
+                })?;
+                let bg = if step_idx % 2 == 1 { bg_ab } else { bg_ba };
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("theia-mvs-pm-gc-step-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(gc_step_pipe);
+                pass.set_bind_group(0, bg, &[dyn_off]);
+                pass.dispatch_workgroups(gx, gy, 1);
             }
+            self.device.queue().submit(Some(encoder.finish()));
         } else {
             if pm_slabs.bg_ba.is_none() || pm_slabs.bg_ab.is_none() {
                 let make_bg =
