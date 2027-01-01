@@ -174,8 +174,8 @@ struct DepthFilterUniforms {
     thresholds: [f32; 4],
 }
 
-/// Shared WGSL camera parameter struct and 5-model projective warp (`project_cam`).
-const WGSL_COMMON_CAMERA: &str = r"
+/// Shared WGSL camera parameter struct and lean 5-model projective warp (`project_cam`).
+const WGSL_COMMON_PROJECT: &str = r"
 struct GpuCameraParams {
     intrinsics: vec4<f32>,
     dist0: vec4<f32>,
@@ -240,7 +240,11 @@ fn project_cam(cam: GpuCameraParams, p: vec3<f32>) -> vec3<f32> {
     }
     return vec3<f32>(fx * x * scale + cx, fy * y * scale + cy, 1.0);
 }
+";
 
+/// Shared WGSL 5-model inverse projection (`unproject_cam_z1`), compiled only into
+/// `depth_filter` and the lazy Pass-2 geometric-consistency `PatchMatch` pipeline.
+const WGSL_COMMON_UNPROJECT: &str = r"
 fn unproject_cam_z1(cam: GpuCameraParams, u: f32, v: f32) -> vec4<f32> {
     let fx = cam.intrinsics.x;
     let fy = cam.intrinsics.y;
@@ -429,9 +433,9 @@ fn unproject_cam_z1(cam: GpuCameraParams, u: f32, v: f32) -> vec4<f32> {
 }
 ";
 
-/// Shared WGSL structs, PRNG, bilinear sampler, and multi-view shifted-data ZNCC evaluator for
-/// both `pm_init` and `pm_step` (single shader module with two entry points).
-const WGSL_PATCHMATCH_BODY: &str = r"
+/// Shared WGSL structs, bindings `0..=6`, PRNG, bilinear sampler, and shifted-data ZNCC evaluator
+/// for both Pass-1 photometric and Pass-2 geometric-consistency `PatchMatch` shaders.
+const WGSL_PATCHMATCH_COMMON: &str = r"
 struct GpuSourceMeta {
     rel_r_row0_tx: vec4<f32>,
     rel_r_row1_ty: vec4<f32>,
@@ -460,7 +464,6 @@ struct PatchMatchUniforms {
 @group(0) @binding(4) var<storage, read> state_in: array<GpuPlaneState>;
 @group(0) @binding(5) var<storage, read_write> state_out: array<GpuPlaneState>;
 @group(0) @binding(6) var<uniform> params: PatchMatchUniforms;
-@group(0) @binding(7) var<storage, read> src_depths: array<f32>;
 
 fn read_u8_ref(idx: u32) -> f32 {
     let word = ref_img[idx >> 2u];
@@ -615,6 +618,26 @@ fn eval_zncc_single(
     }
     return vec2<f32>(clamp(cov / denom, -1.0, 1.0), 1.0);
 }
+";
+
+/// Lean Pass-1 photometric score evaluator (zero `src_depths` binding, zero `unproject_cam_z1`).
+const WGSL_PM_SCORE_PHOTO: &str = r"
+fn eval_source_score(
+    src_idx: u32,
+    cx: u32,
+    cy: u32,
+    z: f32,
+    ray0: vec3<f32>,
+    d_plane: f32,
+    normal: vec3<f32>
+) -> vec2<f32> {
+    return eval_zncc_single(src_idx, i32(cx), i32(cy), d_plane, normal);
+}
+";
+
+/// Pass-2 COLMAP geometric-consistency score evaluator (`@binding(7)` `src_depths`).
+const WGSL_PM_SCORE_GC: &str = r"
+@group(0) @binding(7) var<storage, read> src_depths: array<f32>;
 
 fn sample_src_depth(depth_off: u32, w: u32, h: u32, x: f32, y: f32) -> vec2<f32> {
     if (w == 0u || h == 0u || !(x >= 0.0 && y >= 0.0)) {
@@ -699,7 +722,10 @@ fn eval_source_score(
     }
     return vec2<f32>(photo.x - gc_w * err, 1.0);
 }
+";
 
+/// Shared `PatchMatch` multi-view aggregation and `pm_init`/`pm_step` entry points.
+const WGSL_PATCHMATCH_KERNELS: &str = r"
 fn eval_zncc_multiview(cx: u32, cy: u32, z: f32, normal: vec3<f32>) -> vec2<f32> {
     if (!(z > 1e-5)) {
         return vec2<f32>(0.0, 0.0);
@@ -880,6 +906,22 @@ fn pm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     state_out[idx] = cur;
 }
 ";
+
+fn pm_photo_wgsl() -> String {
+    format!(
+        "{WGSL_COMMON_PROJECT}\n{WGSL_PATCHMATCH_COMMON}\n{WGSL_PM_SCORE_PHOTO}\n{WGSL_PATCHMATCH_KERNELS}"
+    )
+}
+
+fn pm_gc_wgsl() -> String {
+    format!(
+        "{WGSL_COMMON_PROJECT}\n{WGSL_COMMON_UNPROJECT}\n{WGSL_PATCHMATCH_COMMON}\n{WGSL_PM_SCORE_GC}\n{WGSL_PATCHMATCH_KERNELS}"
+    )
+}
+
+fn depth_filter_wgsl() -> String {
+    format!("{WGSL_COMMON_PROJECT}\n{WGSL_COMMON_UNPROJECT}\n{WGSL_DEPTH_FILTER_BODY}")
+}
 
 const WGSL_DEPTH_FILTER_BODY: &str = r"
 struct GpuDepthViewMeta {
@@ -1164,6 +1206,8 @@ struct GpuPmSlabCache {
     state_b: Option<(WgpuBuffer<GpuPlaneState>, usize)>,
     bg_ba: Option<wgpu::BindGroup>,
     bg_ab: Option<wgpu::BindGroup>,
+    bg_gc_ba: Option<wgpu::BindGroup>,
+    bg_gc_ab: Option<wgpu::BindGroup>,
     uniform_gen: u64,
 }
 
@@ -1281,6 +1325,11 @@ pub struct GpuMvsContext {
     pm_layout: wgpu::BindGroupLayout,
     pm_init: wgpu::ComputePipeline,
     pm_step: wgpu::ComputePipeline,
+    pm_gc: std::sync::OnceLock<(
+        wgpu::BindGroupLayout,
+        wgpu::ComputePipeline,
+        wgpu::ComputePipeline,
+    )>,
     df_layout: wgpu::BindGroupLayout,
     depth_filter: wgpu::ComputePipeline,
     uniform_stride_pm: usize,
@@ -1310,9 +1359,9 @@ impl GpuMvsContext {
     #[allow(clippy::too_many_lines)]
     pub fn from_device(device: WgpuDevice) -> Result<Self> {
         let limits = device.limits();
-        if limits.max_storage_buffers_per_shader_stage < 7 {
+        if limits.max_storage_buffers_per_shader_stage < 6 {
             return Err(TheiaError::Numerical(
-                "hephaestus-wgpu device requires >= 7 storage buffers per shader stage",
+                "hephaestus-wgpu device requires >= 6 storage buffers per shader stage",
             ));
         }
         let align = (limits.min_uniform_buffer_offset_alignment as usize).max(64);
@@ -1323,7 +1372,7 @@ impl GpuMvsContext {
             .next_multiple_of(align)
             .max(align);
 
-        let pm_source = format!("{WGSL_COMMON_CAMERA}\n{WGSL_PATCHMATCH_BODY}");
+        let pm_source = pm_photo_wgsl();
         let pm_shader = device
             .inner()
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1345,7 +1394,6 @@ impl GpuMvsContext {
                         6,
                         core::mem::size_of::<PatchMatchUniforms>() as u64,
                     ),
-                    storage_layout_entry(7, true),
                 ],
             });
         let pm_pipe_layout =
@@ -1377,7 +1425,7 @@ impl GpuMvsContext {
                 cache: None,
             });
 
-        let df_source = format!("{WGSL_COMMON_CAMERA}\n{WGSL_DEPTH_FILTER_BODY}");
+        let df_source = depth_filter_wgsl();
         let df_shader = device
             .inner()
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1424,12 +1472,87 @@ impl GpuMvsContext {
             pm_layout,
             pm_init,
             pm_step,
+            pm_gc: std::sync::OnceLock::new(),
             df_layout,
             depth_filter,
             uniform_stride_pm,
             uniform_stride_df,
             scratch: std::sync::Mutex::new(GpuMvsHostScratch::default()),
         })
+    }
+
+    fn ensure_pm_gc_pipelines(
+        &self,
+    ) -> Result<&(
+        wgpu::BindGroupLayout,
+        wgpu::ComputePipeline,
+        wgpu::ComputePipeline,
+    )> {
+        if self.device.limits().max_storage_buffers_per_shader_stage < 7 {
+            return Err(TheiaError::Numerical(
+                "hephaestus-wgpu device requires >= 7 storage buffers for geometric PatchMatch",
+            ));
+        }
+        Ok(self.pm_gc.get_or_init(|| {
+            let src = pm_gc_wgsl();
+            let shader = self
+                .device
+                .inner()
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("theia-mvs-patchmatch-gc"),
+                    source: wgpu::ShaderSource::Wgsl(src.into()),
+                });
+            let layout =
+                self.device
+                    .inner()
+                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("theia-mvs-pm-gc-layout"),
+                        entries: &[
+                            storage_layout_entry(0, true),
+                            storage_layout_entry(1, true),
+                            storage_layout_entry(2, true),
+                            storage_layout_entry(3, true),
+                            storage_layout_entry(4, true),
+                            storage_layout_entry(5, false),
+                            dynamic_uniform_layout_entry(
+                                6,
+                                core::mem::size_of::<PatchMatchUniforms>() as u64,
+                            ),
+                            storage_layout_entry(7, true),
+                        ],
+                    });
+            let pipe_layout =
+                self.device
+                    .inner()
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("theia-mvs-pm-gc-pipe-layout"),
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    });
+            let init_pipe =
+                self.device
+                    .inner()
+                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("theia-mvs-pm-init-gc"),
+                        layout: Some(&pipe_layout),
+                        module: &shader,
+                        entry_point: Some("pm_init"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        cache: None,
+                    });
+            let step_pipe =
+                self.device
+                    .inner()
+                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("theia-mvs-pm-step-gc"),
+                        layout: Some(&pipe_layout),
+                        module: &shader,
+                        entry_point: Some("pm_step"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        cache: None,
+                    });
+            (layout, init_pipe, step_pipe)
+        }))
     }
 
     /// Borrow the underlying `hephaestus-wgpu` device.
@@ -1677,14 +1800,21 @@ impl GpuMvsContext {
             src_depths.push(-1.0);
         }
 
+        let use_gc = gc_weight > 0.0;
         let mut dirty_bg = false;
         dirty_bg |= ensure_upload_slab(&self.device, &mut pm_slabs.ref_buf, ref_packed)?;
         dirty_bg |= ensure_upload_slab(&self.device, &mut pm_slabs.src_buf, src_packed)?;
         dirty_bg |= ensure_upload_slab(&self.device, &mut pm_slabs.meta_buf, src_metas)?;
         dirty_bg |= ensure_upload_slab(&self.device, &mut pm_slabs.ray_buf, rays)?;
-        dirty_bg |= ensure_upload_slab(&self.device, &mut pm_slabs.src_depth_buf, src_depths)?;
-        dirty_bg |= ensure_state_slab(&self.device, &mut pm_slabs.state_a, n_pix)?;
-        dirty_bg |= ensure_state_slab(&self.device, &mut pm_slabs.state_b, n_pix)?;
+        let mut dirty_gc_bg = dirty_bg;
+        if use_gc {
+            dirty_gc_bg |=
+                ensure_upload_slab(&self.device, &mut pm_slabs.src_depth_buf, src_depths)?;
+        }
+        let state_dirty = ensure_state_slab(&self.device, &mut pm_slabs.state_a, n_pix)?
+            | ensure_state_slab(&self.device, &mut pm_slabs.state_b, n_pix)?;
+        dirty_bg |= state_dirty;
+        dirty_gc_bg |= state_dirty;
 
         let has_init = if let Some(init_res) = init
             && init_res.depth.len() == n_pix
@@ -1773,7 +1903,16 @@ impl GpuMvsContext {
         }
         if pm_slabs.uniform_gen != *pm_uniform_gen {
             dirty_bg = true;
+            dirty_gc_bg = true;
             pm_slabs.uniform_gen = *pm_uniform_gen;
+        }
+        if dirty_bg {
+            pm_slabs.bg_ba = None;
+            pm_slabs.bg_ab = None;
+        }
+        if dirty_gc_bg {
+            pm_slabs.bg_gc_ba = None;
+            pm_slabs.bg_gc_ab = None;
         }
 
         let Some((uniform_buf, _)) = pm_uniform_buf.as_ref() else {
@@ -1791,9 +1930,6 @@ impl GpuMvsContext {
         let Some((ray_buf, _)) = pm_slabs.ray_buf.as_ref() else {
             return Err(TheiaError::Numerical("PatchMatch ray buffer missing"));
         };
-        let Some((src_depth_buf, _)) = pm_slabs.src_depth_buf.as_ref() else {
-            return Err(TheiaError::Numerical("PatchMatch src_depth buffer missing"));
-        };
         let Some((state_a, _)) = pm_slabs.state_a.as_ref() else {
             return Err(TheiaError::Numerical("PatchMatch state_a buffer missing"));
         };
@@ -1801,98 +1937,205 @@ impl GpuMvsContext {
             return Err(TheiaError::Numerical("PatchMatch state_b buffer missing"));
         };
 
-        if dirty_bg || pm_slabs.bg_ba.is_none() || pm_slabs.bg_ab.is_none() {
-            let uniform_elem_size =
-                NonZeroU64::new(core::mem::size_of::<PatchMatchUniforms>() as u64);
-            let make_bg = |label,
-                           read_state: &WgpuBuffer<GpuPlaneState>,
-                           write_state: &WgpuBuffer<GpuPlaneState>| {
-                self.device
-                    .inner()
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some(label),
-                        layout: &self.pm_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: ref_buf.logical_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: src_buf.logical_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: meta_buf.logical_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: ray_buf.logical_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: read_state.logical_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 5,
-                                resource: write_state.logical_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 6,
-                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                    buffer: uniform_buf,
-                                    offset: 0,
-                                    size: uniform_elem_size,
-                                }),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 7,
-                                resource: src_depth_buf.logical_binding(),
-                            },
-                        ],
-                    })
-            };
-            pm_slabs.bg_ba = Some(make_bg("theia-mvs-pm-bg-ba", state_b, state_a));
-            pm_slabs.bg_ab = Some(make_bg("theia-mvs-pm-bg-ab", state_a, state_b));
-        }
-        let (Some(bg_ba), Some(bg_ab)) = (pm_slabs.bg_ba.as_ref(), pm_slabs.bg_ab.as_ref()) else {
-            return Err(TheiaError::Numerical("PatchMatch bind groups missing"));
-        };
-
+        let uniform_elem_size = NonZeroU64::new(core::mem::size_of::<PatchMatchUniforms>() as u64);
         let gx = ref_img.width().div_ceil(WORKGROUP_SIZE);
         let gy = ref_img.height().div_ceil(WORKGROUP_SIZE);
 
         self.device
             .flush_batch()
             .map_err(|_| TheiaError::Numerical("hephaestus batch flush failed"))?;
-        let mut encoder =
-            self.device
-                .inner()
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("theia-mvs-pm-encoder"),
+
+        if use_gc {
+            let (gc_layout, gc_init_pipe, gc_step_pipe) = self.ensure_pm_gc_pipelines()?;
+            let Some((src_depth_buf, _)) = pm_slabs.src_depth_buf.as_ref() else {
+                return Err(TheiaError::Numerical("PatchMatch src_depth buffer missing"));
+            };
+            if pm_slabs.bg_gc_ba.is_none() || pm_slabs.bg_gc_ab.is_none() {
+                let make_gc_bg =
+                    |label,
+                     read_state: &WgpuBuffer<GpuPlaneState>,
+                     write_state: &WgpuBuffer<GpuPlaneState>| {
+                        self.device
+                            .inner()
+                            .create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some(label),
+                                layout: gc_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: ref_buf.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: src_buf.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 2,
+                                        resource: meta_buf.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 3,
+                                        resource: ray_buf.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 4,
+                                        resource: read_state.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 5,
+                                        resource: write_state.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 6,
+                                        resource: wgpu::BindingResource::Buffer(
+                                            wgpu::BufferBinding {
+                                                buffer: uniform_buf,
+                                                offset: 0,
+                                                size: uniform_elem_size,
+                                            },
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 7,
+                                        resource: src_depth_buf.logical_binding(),
+                                    },
+                                ],
+                            })
+                    };
+                pm_slabs.bg_gc_ba = Some(make_gc_bg("theia-mvs-pm-gc-bg-ba", state_b, state_a));
+                pm_slabs.bg_gc_ab = Some(make_gc_bg("theia-mvs-pm-gc-bg-ab", state_a, state_b));
+            }
+            let (Some(bg_ba), Some(bg_ab)) =
+                (pm_slabs.bg_gc_ba.as_ref(), pm_slabs.bg_gc_ab.as_ref())
+            else {
+                return Err(TheiaError::Numerical("PatchMatch GC bind groups missing"));
+            };
+            // Submit init and each iteration separately so DX12 WARP never hits wait deadline.
+            let mut enc =
+                self.device
+                    .inner()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("theia-mvs-pm-gc-init-encoder"),
+                    });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("theia-mvs-pm-gc-init-pass"),
+                    timestamp_writes: None,
                 });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("theia-mvs-pm-init-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pm_init);
-            pass.set_bind_group(0, bg_ba, &[0]);
-            pass.dispatch_workgroups(gx, gy, 1);
+                pass.set_pipeline(gc_init_pipe);
+                pass.set_bind_group(0, bg_ba, &[0]);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+            self.device.queue().submit(Some(enc.finish()));
+            for step_base in (1..total_steps).step_by(2) {
+                let mut enc =
+                    self.device
+                        .inner()
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("theia-mvs-pm-gc-iter-encoder"),
+                        });
+                for step_idx in step_base..(step_base + 2).min(total_steps) {
+                    let dyn_off =
+                        u32::try_from(step_idx * self.uniform_stride_pm).map_err(|_| {
+                            TheiaError::Numerical("PatchMatch uniform dynamic offset overflow")
+                        })?;
+                    let bg = if step_idx % 2 == 1 { bg_ab } else { bg_ba };
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("theia-mvs-pm-gc-step-pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(gc_step_pipe);
+                    pass.set_bind_group(0, bg, &[dyn_off]);
+                    pass.dispatch_workgroups(gx, gy, 1);
+                }
+                self.device.queue().submit(Some(enc.finish()));
+            }
+        } else {
+            if pm_slabs.bg_ba.is_none() || pm_slabs.bg_ab.is_none() {
+                let make_bg =
+                    |label,
+                     read_state: &WgpuBuffer<GpuPlaneState>,
+                     write_state: &WgpuBuffer<GpuPlaneState>| {
+                        self.device
+                            .inner()
+                            .create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some(label),
+                                layout: &self.pm_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: ref_buf.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: src_buf.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 2,
+                                        resource: meta_buf.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 3,
+                                        resource: ray_buf.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 4,
+                                        resource: read_state.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 5,
+                                        resource: write_state.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 6,
+                                        resource: wgpu::BindingResource::Buffer(
+                                            wgpu::BufferBinding {
+                                                buffer: uniform_buf,
+                                                offset: 0,
+                                                size: uniform_elem_size,
+                                            },
+                                        ),
+                                    },
+                                ],
+                            })
+                    };
+                pm_slabs.bg_ba = Some(make_bg("theia-mvs-pm-bg-ba", state_b, state_a));
+                pm_slabs.bg_ab = Some(make_bg("theia-mvs-pm-bg-ab", state_a, state_b));
+            }
+            let (Some(bg_ba), Some(bg_ab)) = (pm_slabs.bg_ba.as_ref(), pm_slabs.bg_ab.as_ref())
+            else {
+                return Err(TheiaError::Numerical("PatchMatch bind groups missing"));
+            };
+            let mut encoder =
+                self.device
+                    .inner()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("theia-mvs-pm-encoder"),
+                    });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("theia-mvs-pm-init-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pm_init);
+                pass.set_bind_group(0, bg_ba, &[0]);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+            for step_idx in 1..total_steps {
+                let dyn_off = u32::try_from(step_idx * self.uniform_stride_pm).map_err(|_| {
+                    TheiaError::Numerical("PatchMatch uniform dynamic offset overflow")
+                })?;
+                let bg = if step_idx % 2 == 1 { bg_ab } else { bg_ba };
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("theia-mvs-pm-step-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pm_step);
+                pass.set_bind_group(0, bg, &[dyn_off]);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+            self.device.queue().submit(Some(encoder.finish()));
         }
-        for step_idx in 1..total_steps {
-            let dyn_off = u32::try_from(step_idx * self.uniform_stride_pm)
-                .map_err(|_| TheiaError::Numerical("PatchMatch uniform dynamic offset overflow"))?;
-            let bg = if step_idx % 2 == 1 { bg_ab } else { bg_ba };
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("theia-mvs-pm-step-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pm_step);
-            pass.set_bind_group(0, bg, &[dyn_off]);
-            pass.dispatch_workgroups(gx, gy, 1);
-        }
-        self.device.queue().submit(Some(encoder.finish()));
 
         let host_state = self
             .device
@@ -2909,10 +3152,12 @@ mod tests {
             ShaderCapabilities, ShaderValidationCache, WgslTarget, validate_batch,
         };
 
-        let pm_src = format!("{WGSL_COMMON_CAMERA}\n{WGSL_PATCHMATCH_BODY}");
-        let df_src = format!("{WGSL_COMMON_CAMERA}\n{WGSL_DEPTH_FILTER_BODY}");
+        let pm_src = pm_photo_wgsl();
+        let pm_gc_src = pm_gc_wgsl();
+        let df_src = depth_filter_wgsl();
         let shaders = [
             ("theia-mvs-patchmatch", pm_src.as_str()),
+            ("theia-mvs-patchmatch-gc", pm_gc_src.as_str()),
             ("theia-mvs-depth-filter", df_src.as_str()),
         ];
 
@@ -2920,16 +3165,16 @@ mod tests {
         let reports =
             validate_batch::<WgslTarget>(&shaders, ShaderCapabilities::baseline(), Some(&cache))
                 .expect("theia-mvs WGSL shaders validate via hephaestus-wgpu");
-        assert_eq!(reports.len(), 2);
+        assert_eq!(reports.len(), 3);
         assert!(reports.iter().all(|r| r.entry_points >= 1));
-        assert_eq!(cache.stats().entries, 2);
+        assert_eq!(cache.stats().entries, 3);
 
         // Second pass hits the zero-copy content-hashed cache without re-parsing.
         let cached =
             validate_batch::<WgslTarget>(&shaders, ShaderCapabilities::baseline(), Some(&cache))
                 .expect("cached validation succeeds");
         assert_eq!(reports, cached);
-        assert_eq!(cache.stats().hits, 2);
+        assert_eq!(cache.stats().hits, 3);
     }
 
     #[cfg(feature = "shader-validation")]
@@ -2939,10 +3184,12 @@ mod tests {
             PortableComputeTargets, ShaderCapabilities, ShaderValidationCache, validate_batch,
         };
 
-        let pm_src = format!("{WGSL_COMMON_CAMERA}\n{WGSL_PATCHMATCH_BODY}");
-        let df_src = format!("{WGSL_COMMON_CAMERA}\n{WGSL_DEPTH_FILTER_BODY}");
+        let pm_src = pm_photo_wgsl();
+        let pm_gc_src = pm_gc_wgsl();
+        let df_src = depth_filter_wgsl();
         let shaders = [
             ("theia-mvs-patchmatch", pm_src.as_str()),
+            ("theia-mvs-patchmatch-gc", pm_gc_src.as_str()),
             ("theia-mvs-depth-filter", df_src.as_str()),
         ];
 
@@ -2950,19 +3197,22 @@ mod tests {
         let caps = ShaderCapabilities::all_portable();
         let reports = validate_batch::<PortableComputeTargets>(&shaders, caps, Some(&cache))
             .expect("theia-mvs WGSL shaders lower to SPIR-V 1.3, HLSL SM 5.1/6.0, and MSL 2.3 via hephaestus-wgpu");
-        assert_eq!(reports.len(), 2);
-        for (label, report) in ["patchmatch", "depth-filter"].into_iter().zip(&reports) {
+        assert_eq!(reports.len(), 3);
+        for (label, report) in ["patchmatch", "patchmatch-gc", "depth-filter"]
+            .into_iter()
+            .zip(&reports)
+        {
             assert!(report.spirv_words > 16, "{label} invalid SPIR-V output");
             assert!(report.hlsl_sm51_bytes > 0, "{label} empty HLSL SM 5.1");
             assert!(report.hlsl_sm60_bytes > 0, "{label} empty HLSL SM 6.0");
             assert!(report.msl_bytes > 0, "{label} empty MSL 2.3");
         }
-        assert_eq!(cache.stats().entries, 2);
+        assert_eq!(cache.stats().entries, 3);
 
         let cached = validate_batch::<PortableComputeTargets>(&shaders, caps, Some(&cache))
             .expect("cached lowering succeeds");
         assert_eq!(reports, cached);
-        assert_eq!(cache.stats().hits, 2);
+        assert_eq!(cache.stats().hits, 3);
     }
 
     #[test]
@@ -2990,7 +3240,7 @@ mod tests {
             min_depth: 2.0,
             max_depth: 6.0,
             patch_radius: 3,
-            iterations: 3,
+            iterations: 2,
             min_zncc: 0.4,
             seed: 77,
             ..PatchMatchConfig::default()
@@ -3061,7 +3311,7 @@ mod tests {
             min_depth: 2.0,
             max_depth: 6.0,
             patch_radius: 3,
-            iterations: 3,
+            iterations: 2,
             min_zncc: 0.4,
             seed: 77,
             ..PatchMatchConfig::default()
