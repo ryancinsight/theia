@@ -16,6 +16,7 @@ theia-core = { path = "../theia-core" }
 theia-calib = { path = "../theia-calib" }
 leto.workspace = true
 leto-ops.workspace = true
+moirai.workspace = true
 athena-core.workspace = true
 athena-leto.workspace = true
 

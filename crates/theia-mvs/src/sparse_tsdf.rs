@@ -59,6 +59,7 @@ pub struct SparseTsdfVolume {
     inv_voxel: f64,
     inv_trunc: f64,
     blocks: Vec<VoxelBlock>,
+    block_coords: Vec<[i32; 3]>,
     index: HashMap<[i32; 3], u32>,
 }
 
@@ -86,6 +87,7 @@ impl SparseTsdfVolume {
             inv_voxel: 1.0 / vs,
             inv_trunc: 1.0 / tr,
             blocks: Vec::new(),
+            block_coords: Vec::new(),
             index: HashMap::new(),
         }
     }
@@ -123,6 +125,7 @@ impl SparseTsdfVolume {
         }
         let id = u32::try_from(self.blocks.len()).ok()?;
         self.blocks.push(VoxelBlock::default());
+        self.block_coords.push(bcoord);
         self.index.insert(bcoord, id);
         Some(id)
     }
@@ -158,7 +161,7 @@ impl SparseTsdfVolume {
         let inv_v = self.inv_voxel;
 
         // 1. Allocate blocks intersecting the surface truncation band (bounded by max_blocks).
-        let mut touched = std::collections::HashSet::<u32>::new();
+        let mut touched = vec![false; self.blocks.len()];
         for y in 0..h {
             let yf = y as f64;
             let row = y * w;
@@ -190,14 +193,18 @@ impl SparseTsdfVolume {
                         bz.div_euclid(block_span_vox),
                     ];
                     if let Some(id) = self.ensure_block(bc) {
-                        touched.insert(id);
+                        let iu = id as usize;
+                        if iu >= touched.len() {
+                            touched.resize(iu + 1, false);
+                        }
+                        touched[iu] = true;
                     }
                     t += step;
                 }
             }
         }
 
-        // 2. Project and fuse only voxels inside touched blocks.
+        // 2. Project and fuse voxels inside touched blocks in parallel via `moirai`.
         let vs = self.cfg.voxel_size;
         let step_x = pose.r * Vector3::new(vs, 0.0, 0.0);
         let step_y = pose.r * Vector3::new(0.0, vs, 0.0);
@@ -208,60 +215,65 @@ impl SparseTsdfVolume {
         let h_f = f64::from(height);
         let w_max = f64::from(width - 1);
         let h_max = f64::from(height - 1);
+        let block_coords = &self.block_coords;
+        let touched_ref = &touched;
 
-        let coord_by_id: Vec<([i32; 3], u32)> = self
-            .index
-            .iter()
-            .filter_map(|(&bc, &id)| touched.contains(&id).then_some((bc, id)))
-            .collect();
-
-        for (bc, bid) in coord_by_id {
-            let origin = Vector3::new(
-                f64::from(bc[0] * block_span_vox) * vs,
-                f64::from(bc[1] * block_span_vox) * vs,
-                f64::from(bc[2] * block_span_vox) * vs,
-            );
-            let p0 = pose.transform_point(origin);
-            let blk = &mut self.blocks[bid as usize];
-            let mut pz = p0;
-            for lz in 0..BLOCK_SIDE {
-                let mut py = pz;
-                let z_off = lz * BLOCK_SIDE * BLOCK_SIDE;
-                for ly in 0..BLOCK_SIDE {
-                    let mut pc = py;
-                    let y_off = z_off + ly * BLOCK_SIDE;
-                    for lx in 0..BLOCK_SIDE {
-                        if pc.z > 0.0
-                            && let Some(uv) = cam.project(pc)
-                            && uv.x.is_finite()
-                            && uv.y.is_finite()
-                            && uv.x >= 0.0
-                            && uv.y >= 0.0
-                            && uv.x < w_f
-                            && uv.y < h_f
-                        {
-                            let u = uv.x.round().clamp(0.0, w_max) as u32;
-                            let v = uv.y.round().clamp(0.0, h_max) as u32;
-                            let d_obs = depth[(v * width + u) as usize];
-                            if d_obs.is_finite() && d_obs > 0.0 {
-                                let sdf = f64::from(d_obs) - pc.z;
-                                if sdf >= -trunc {
-                                    let val = (sdf * inv_trunc).min(1.0) as f32;
-                                    let idx = y_off + lx;
-                                    let w_old = blk.weight[idx];
-                                    let w_new = (w_old + 1.0).min(max_w);
-                                    blk.tsdf[idx] = (blk.tsdf[idx] * w_old + val) / (w_old + 1.0);
-                                    blk.weight[idx] = w_new;
+        moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
+            &mut self.blocks,
+            1,
+            |bid, blk_slice| {
+                if !touched_ref.get(bid).copied().unwrap_or(false) {
+                    return;
+                }
+                let bc = block_coords[bid];
+                let blk = &mut blk_slice[0];
+                let origin = Vector3::new(
+                    f64::from(bc[0] * block_span_vox) * vs,
+                    f64::from(bc[1] * block_span_vox) * vs,
+                    f64::from(bc[2] * block_span_vox) * vs,
+                );
+                let p0 = pose.transform_point(origin);
+                let mut pz = p0;
+                for lz in 0..BLOCK_SIDE {
+                    let mut py = pz;
+                    let z_off = lz * BLOCK_SIDE * BLOCK_SIDE;
+                    for ly in 0..BLOCK_SIDE {
+                        let mut pc = py;
+                        let y_off = z_off + ly * BLOCK_SIDE;
+                        for lx in 0..BLOCK_SIDE {
+                            if pc.z > 0.0
+                                && let Some(uv) = cam.project(pc)
+                                && uv.x.is_finite()
+                                && uv.y.is_finite()
+                                && uv.x >= 0.0
+                                && uv.y >= 0.0
+                                && uv.x < w_f
+                                && uv.y < h_f
+                            {
+                                let u = uv.x.round().clamp(0.0, w_max) as u32;
+                                let v = uv.y.round().clamp(0.0, h_max) as u32;
+                                let d_obs = depth[(v * width + u) as usize];
+                                if d_obs.is_finite() && d_obs > 0.0 {
+                                    let sdf = f64::from(d_obs) - pc.z;
+                                    if sdf >= -trunc {
+                                        let val = (sdf * inv_trunc).min(1.0) as f32;
+                                        let idx = y_off + lx;
+                                        let w_old = blk.weight[idx];
+                                        let w_new = (w_old + 1.0).min(max_w);
+                                        blk.tsdf[idx] =
+                                            (blk.tsdf[idx] * w_old + val) / (w_old + 1.0);
+                                        blk.weight[idx] = w_new;
+                                    }
                                 }
                             }
+                            pc += step_x;
                         }
-                        pc += step_x;
+                        py += step_y;
                     }
-                    py += step_y;
+                    pz += step_z;
                 }
-                pz += step_z;
-            }
-        }
+            },
+        );
     }
 
     fn gradient_at(&self, vi: i32, vj: i32, vk: i32) -> [f64; 3] {
@@ -273,6 +285,65 @@ impl SparseTsdfVolume {
             s(vi, vj + 1, vk) - s(vi, vj - 1, vk),
             s(vi, vj, vk + 1) - s(vi, vj, vk - 1),
         ]
+    }
+
+    #[inline]
+    fn sample_cell_corners(
+        &self,
+        nbr: [Option<u32>; 8],
+        blk0: &VoxelBlock,
+        local: [usize; 3],
+        min_support: f32,
+    ) -> Option<[f32; 8]> {
+        const CORNERS: [[usize; 3]; 8] = [
+            [0, 0, 0],
+            [1, 0, 0],
+            [1, 1, 0],
+            [0, 1, 0],
+            [0, 0, 1],
+            [1, 0, 1],
+            [1, 1, 1],
+            [0, 1, 1],
+        ];
+        let [lx, ly, lz] = local;
+        let mut c_val = [0.0_f32; 8];
+        if lx + 1 < BLOCK_SIDE && ly + 1 < BLOCK_SIDE && lz + 1 < BLOCK_SIDE {
+            // Interior fast path: all 8 corners live inside `blk0`.
+            let i000 = (lz * BLOCK_SIDE + ly) * BLOCK_SIDE + lx;
+            let idx8 = [
+                i000,
+                i000 + 1,
+                i000 + BLOCK_SIDE + 1,
+                i000 + BLOCK_SIDE,
+                i000 + BLOCK_SIDE * BLOCK_SIDE,
+                i000 + BLOCK_SIDE * BLOCK_SIDE + 1,
+                i000 + BLOCK_SIDE * BLOCK_SIDE + BLOCK_SIDE + 1,
+                i000 + BLOCK_SIDE * BLOCK_SIDE + BLOCK_SIDE,
+            ];
+            for (slot, k) in c_val.iter_mut().zip(idx8) {
+                if blk0.weight[k] < min_support {
+                    return None;
+                }
+                *slot = blk0.tsdf[k];
+            }
+            return Some(c_val);
+        }
+        for (slot, c) in c_val.iter_mut().zip(CORNERS) {
+            let cx = lx + c[0];
+            let cy = ly + c[1];
+            let cz = lz + c[2];
+            let bmask = usize::from(cx >= BLOCK_SIDE)
+                | (usize::from(cy >= BLOCK_SIDE) << 1)
+                | (usize::from(cz >= BLOCK_SIDE) << 2);
+            let nbid = nbr[bmask]?;
+            let idx = ((cz & 7) * BLOCK_SIDE + (cy & 7)) * BLOCK_SIDE + (cx & 7);
+            let b = &self.blocks[nbid as usize];
+            if b.weight[idx] < min_support {
+                return None;
+            }
+            *slot = b.tsdf[idx];
+        }
+        Some(c_val)
     }
 
     /// Extract a welded, outward-oriented support-gated triangle surface as **`gaia::IndexedMesh<f64>`**.
@@ -292,46 +363,53 @@ impl SparseTsdfVolume {
         let vs = self.cfg.voxel_size;
         let bs = BLOCK_SIDE as i32;
 
-        let mut block_coords: Vec<[i32; 3]> = self.index.keys().copied().collect();
-        block_coords.sort_unstable();
-        for bc in block_coords {
-            let ox = bc[0] * bs;
-            let oy = bc[1] * bs;
-            let oz = bc[2] * bs;
-            for lz in 0..bs {
-                for ly in 0..bs {
-                    for lx in 0..bs {
-                        let vi = ox + lx;
-                        let vj = oy + ly;
-                        let vk = oz + lz;
+        let mut block_entries: Vec<([i32; 3], u32)> = self
+            .block_coords
+            .iter()
+            .enumerate()
+            .map(|(id, &bc)| (bc, id as u32))
+            .collect();
+        block_entries.sort_unstable_by_key(|&(bc, _)| bc);
+
+        for (bc, bid) in block_entries {
+            let (ox, oy, oz) = (bc[0] * bs, bc[1] * bs, bc[2] * bs);
+            // Cache the 8 (+x, +y, +z) neighbor block IDs once per block (zero HashMap lookups
+            // inside the 8x8x8 voxel loop).
+            let mut nbr = [None; 8];
+            nbr[0] = Some(bid);
+            for (mask, slot) in nbr.iter_mut().enumerate().skip(1) {
+                let nbc = [
+                    bc[0] + (mask & 1) as i32,
+                    bc[1] + ((mask >> 1) & 1) as i32,
+                    bc[2] + ((mask >> 2) & 1) as i32,
+                ];
+                *slot = self.index.get(&nbc).copied();
+            }
+            let blk0 = &self.blocks[bid as usize];
+            for lz in 0..BLOCK_SIDE {
+                let vk = oz + lz as i32;
+                for ly in 0..BLOCK_SIDE {
+                    let vj = oy + ly as i32;
+                    for lx in 0..BLOCK_SIDE {
+                        let Some(c_val) =
+                            self.sample_cell_corners(nbr, blk0, [lx, ly, lz], min_support)
+                        else {
+                            continue;
+                        };
+                        if c_val.iter().all(|&v| v >= 0.0) || c_val.iter().all(|&v| v < 0.0) {
+                            continue;
+                        }
+                        let vi = ox + lx as i32;
                         let mut c_idx = [[0i32; 3]; 8];
-                        let mut c_val = [0.0_f32; 8];
-                        let mut supported = true;
+                        let mut pts = [[0.0_f64; 3]; 8];
                         for ci in 0..8 {
                             let coord = [
                                 vi + CORNERS[ci][0],
                                 vj + CORNERS[ci][1],
                                 vk + CORNERS[ci][2],
                             ];
-                            if let Some((val, wt)) = self.get_voxel(coord[0], coord[1], coord[2])
-                                && wt >= min_support
-                            {
-                                c_idx[ci] = coord;
-                                c_val[ci] = val;
-                            } else {
-                                supported = false;
-                                break;
-                            }
-                        }
-                        if !supported {
-                            continue;
-                        }
-                        if c_val.iter().all(|&v| v >= 0.0) || c_val.iter().all(|&v| v < 0.0) {
-                            continue;
-                        }
-                        let mut pts = [[0.0_f64; 3]; 8];
-                        for (pt, coord) in pts.iter_mut().zip(&c_idx) {
-                            *pt = [
+                            c_idx[ci] = coord;
+                            pts[ci] = [
                                 f64::from(coord[0]) * vs,
                                 f64::from(coord[1]) * vs,
                                 f64::from(coord[2]) * vs,

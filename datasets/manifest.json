@@ -156,6 +156,212 @@
         }
       ],
       "notes": "Optional upstream learned extractor/matcher checkpoints executed purely on Atlas coeus-nn (request via --dataset learned_vision_onnx)."
+    },
+    {
+      "id": "middlebury_dino_ring",
+      "tier": 2,
+      "category": "multiview_stereo",
+      "license": "Academic / Middlebury MVS",
+      "source_page": "https://vision.middlebury.edu/mview/data/",
+      "urls": [
+        {
+          "url": "https://vision.middlebury.edu/mview/data/data/dinoRing.zip",
+          "filename": "dinoRing.zip",
+          "extract": "zip"
+        }
+      ],
+      "notes": "48 calibrated 360-degree turntable images of a plaster dinosaur with exact projection matrices dinoR_par.txt (~11.4 MB)."
+    },
+    {
+      "id": "middlebury_2003_cones",
+      "tier": 2,
+      "category": "stereo_sgm",
+      "license": "Academic / Middlebury Stereo 2003",
+      "source_page": "https://vision.middlebury.edu/stereo/data/scenes2003/",
+      "urls": [
+        {"url": "https://vision.middlebury.edu/stereo/data/scenes2003/newdata/cones/im2.png", "filename": "im2.png"},
+        {"url": "https://vision.middlebury.edu/stereo/data/scenes2003/newdata/cones/im6.png", "filename": "im6.png"},
+        {"url": "https://vision.middlebury.edu/stereo/data/scenes2003/newdata/cones/disp2.png", "filename": "disp2.png"}
+      ],
+      "notes": "Quarter-resolution 450x375 Cones stereo pair with quarter-pixel ground-truth disparity map disp2.png."
+    },
+    {
+      "id": "middlebury_2003_teddy",
+      "tier": 2,
+      "category": "stereo_sgm",
+      "license": "Academic / Middlebury Stereo 2003",
+      "source_page": "https://vision.middlebury.edu/stereo/data/scenes2003/",
+      "urls": [
+        {"url": "https://vision.middlebury.edu/stereo/data/scenes2003/newdata/teddy/im2.png", "filename": "im2.png"},
+        {"url": "https://vision.middlebury.edu/stereo/data/scenes2003/newdata/teddy/im6.png", "filename": "im6.png"},
+        {"url": "https://vision.middlebury.edu/stereo/data/scenes2003/newdata/teddy/disp2.png", "filename": "disp2.png"}
+      ],
+      "notes": "Quarter-resolution 450x375 Teddy stereo pair with quarter-pixel ground-truth disparity map disp2.png."
+    },
+    {
+      "id": "opensfm_lund",
+      "tier": 2,
+      "category": "photogrammetry_exif_sfm",
+      "license": "BSD-2-Clause (Mapillary OpenSfM sample dataset)",
+      "source_page": "https://github.com/mapillary/OpenSfM/tree/main/data/lund",
+      "urls": [
+        {"url": "https://raw.githubusercontent.com/mapillary/OpenSfM/main/data/lund/images/01.jpg", "filename": "01.jpg"},
+        {"url": "https://raw.githubusercontent.com/mapillary/OpenSfM/main/data/lund/images/02.jpg", "filename": "02.jpg"},
+        {"url": "https://raw.githubusercontent.com/mapillary/OpenSfM/main/data/lund/images/03.jpg", "filename": "03.jpg"},
+        {"url": "https://raw.githubusercontent.com/mapillary/OpenSfM/main/data/lund/images/04.jpg", "filename": "04.jpg"},
+        {"url": "https://raw.githubusercontent.com/mapillary/OpenSfM/main/data/lund/images/05.jpg", "filename": "05.jpg"},
+        {"url": "https://raw.githubusercontent.com/mapillary/OpenSfM/main/data/lund/images/06.jpg", "filename": "06.jpg"},
+        {"url": "https://raw.githubusercontent.com/mapillary/OpenSfM/main/data/lund/images/07.jpg", "filename": "07.jpg"},
+        {"url": "https://raw.githubusercontent.com/mapillary/OpenSfM/main/data/lund/images/08.jpg", "filename": "08.jpg"},
+        {"url": "https://raw.githubusercontent.com/mapillary/OpenSfM/main/data/lund/images/09.jpg", "filename": "09.jpg"},
+        {"url": "https://raw.githubusercontent.com/mapillary/OpenSfM/main/data/lund/images/10.jpg", "filename": "10.jpg"},
+        {"url": "https://raw.githubusercontent.com/mapillary/OpenSfM/main/data/lund/images/11.jpg", "filename": "11.jpg"},
+        {"url": "https://raw.githubusercontent.com/mapillary/OpenSfM/main/data/lund/images/12.jpg", "filename": "12.jpg"}
+      ],
+      "notes": "12 sequential outdoor Lund Cathedral architectural photographs with EXIF focal metadata."
+    },
+    {
+      "id": "alicevision_monstree_mini6",
+      "tier": 2,
+      "category": "photogrammetry_exif_sfm",
+      "license": "CC BY-SA 4.0 (AliceVision / Meshroom)",
+      "source_page": "https://github.com/alicevision/dataset_monstree",
+      "urls": [
+        {"url": "https://raw.githubusercontent.com/alicevision/dataset_monstree/master/mini6/IMG_1024.JPG", "filename": "IMG_1024.JPG"},
+        {"url": "https://raw.githubusercontent.com/alicevision/dataset_monstree/master/mini6/IMG_1026.JPG", "filename": "IMG_1026.JPG"},
+        {"url": "https://raw.githubusercontent.com/alicevision/dataset_monstree/master/mini6/IMG_1028.JPG", "filename": "IMG_1028.JPG"},
+        {"url": "https://raw.githubusercontent.com/alicevision/dataset_monstree/master/mini6/IMG_1030.JPG", "filename": "IMG_1030.JPG"},
+        {"url": "https://raw.githubusercontent.com/alicevision/dataset_monstree/master/mini6/IMG_1032.JPG", "filename": "IMG_1032.JPG"},
+        {"url": "https://raw.githubusercontent.com/alicevision/dataset_monstree/master/mini6/IMG_1040.JPG", "filename": "IMG_1040.JPG"}
+      ],
+      "notes": "6 outdoor iPhone 7 photographs of a gnarled tree sculpture from the official AliceVision/Meshroom benchmark."
+    },
+    {
+      "id": "bal_trafalgar_21",
+      "tier": 2,
+      "category": "sfm_bundle_adjustment",
+      "license": "Academic / UW GRAIL public release",
+      "source_page": "https://grail.cs.washington.edu/projects/bal/",
+      "urls": [
+        {
+          "url": "https://grail.cs.washington.edu/projects/bal/data/trafalgar/problem-21-11315-pre.txt.bz2",
+          "filename": "problem-21-11315-pre.txt.bz2",
+          "decompress": "bz2",
+          "output": "problem-21-11315-pre.txt"
+        }
+      ],
+      "notes": "21 cameras, 11,315 3-D points, 36,455 observations from Trafalgar Square."
+    },
+    {
+      "id": "bal_dubrovnik_16",
+      "tier": 2,
+      "category": "sfm_bundle_adjustment",
+      "license": "Academic / UW GRAIL public release",
+      "source_page": "https://grail.cs.washington.edu/projects/bal/",
+      "urls": [
+        {
+          "url": "https://grail.cs.washington.edu/projects/bal/data/dubrovnik/problem-16-22106-pre.txt.bz2",
+          "filename": "problem-16-22106-pre.txt.bz2",
+          "decompress": "bz2",
+          "output": "problem-16-22106-pre.txt"
+        }
+      ],
+      "notes": "16 cameras, 22,106 3-D points, 83,718 observations from Dubrovnik."
+    },
+    {
+      "id": "bal_venice_52",
+      "tier": 2,
+      "category": "sfm_bundle_adjustment",
+      "license": "Academic / UW GRAIL public release",
+      "source_page": "https://grail.cs.washington.edu/projects/bal/",
+      "urls": [
+        {
+          "url": "https://grail.cs.washington.edu/projects/bal/data/venice/problem-52-64053-pre.txt.bz2",
+          "filename": "problem-52-64053-pre.txt.bz2",
+          "decompress": "bz2",
+          "output": "problem-52-64053-pre.txt"
+        }
+      ],
+      "notes": "52 cameras, 64,053 3-D points, 347,173 observations from Venice (large-scale Schur BA memory/speed benchmark)."
+    },
+    {
+      "id": "bal_ladybug_138",
+      "tier": 2,
+      "category": "sfm_bundle_adjustment",
+      "license": "Academic / UW GRAIL public release",
+      "source_page": "https://grail.cs.washington.edu/projects/bal/",
+      "urls": [
+        {
+          "url": "https://grail.cs.washington.edu/projects/bal/data/ladybug/problem-138-19878-pre.txt.bz2",
+          "filename": "problem-138-19878-pre.txt.bz2",
+          "decompress": "bz2",
+          "output": "problem-138-19878-pre.txt"
+        }
+      ],
+      "notes": "138 cameras, 19,878 3-D points, 85,217 observations (multi-camera Schur scaling benchmark)."
+    },
+    {
+      "id": "middlebury_2005_art",
+      "tier": 2,
+      "category": "stereo_sgm",
+      "license": "Academic / Middlebury Stereo 2005",
+      "source_page": "https://vision.middlebury.edu/stereo/data/scenes2005/",
+      "urls": [
+        {
+          "url": "https://vision.middlebury.edu/stereo/data/scenes2005/ThirdSize/zip-2views/Art-2views.zip",
+          "filename": "Art-2views.zip",
+          "extract": "zip"
+        }
+      ],
+      "notes": "Third-resolution 463x370 Art stereo pair with 1/3-pixel ground-truth disparity disp1.png."
+    },
+    {
+      "id": "bal_trafalgar_257",
+      "tier": 2,
+      "category": "sfm_bundle_adjustment",
+      "license": "Academic / UW GRAIL public release",
+      "source_page": "https://grail.cs.washington.edu/projects/bal/",
+      "urls": [
+        {
+          "url": "https://grail.cs.washington.edu/projects/bal/data/trafalgar/problem-257-65132-pre.txt.bz2",
+          "filename": "problem-257-65132-pre.txt.bz2",
+          "decompress": "bz2",
+          "output": "problem-257-65132-pre.txt"
+        }
+      ],
+      "notes": "257 cameras, 65,132 3-D points, 225,911 observations from Trafalgar Square (sparse CSR PCG/SparseLu crossover benchmark)."
+    },
+    {
+      "id": "bal_ladybug_372",
+      "tier": 2,
+      "category": "sfm_bundle_adjustment",
+      "license": "Academic / UW GRAIL public release",
+      "source_page": "https://grail.cs.washington.edu/projects/bal/",
+      "urls": [
+        {
+          "url": "https://grail.cs.washington.edu/projects/bal/data/ladybug/problem-372-47423-pre.txt.bz2",
+          "filename": "problem-372-47423-pre.txt.bz2",
+          "decompress": "bz2",
+          "output": "problem-372-47423-pre.txt"
+        }
+      ],
+      "notes": "372 cameras (dim=2232), 47,423 3-D points, 204,472 observations (verifies AMD SparseLu >2048 order and sparse CSR PCG)."
+    },
+    {
+      "id": "bal_ladybug_1723",
+      "tier": 2,
+      "category": "sfm_bundle_adjustment",
+      "license": "Academic / UW GRAIL public release",
+      "source_page": "https://grail.cs.washington.edu/projects/bal/",
+      "urls": [
+        {
+          "url": "https://grail.cs.washington.edu/projects/bal/data/ladybug/problem-1723-156502-pre.txt.bz2",
+          "filename": "problem-1723-156502-pre.txt.bz2",
+          "decompress": "bz2",
+          "output": "problem-1723-156502-pre.txt"
+        }
+      ],
+      "notes": "1,723 cameras (dim=10,338), 156,502 3-D points, 678,718 observations (large-scale block-sparse CSR Schur PCG proof)."
     }
   ]
 }

@@ -419,6 +419,47 @@ pub fn pnp_dlt<C: CameraModel<f64>>(
     (t.x.is_finite() && t.y.is_finite() && t.z.is_finite()).then_some(CameraPose::new(r, t))
 }
 
+struct P3pRansacSolver<'a, C: CameraModel<f64>> {
+    cam: &'a C,
+    world: &'a [Vector3<f64>],
+    pixels: &'a [Vector2<f64>],
+    rays: &'a [Option<Vector3<f64>>],
+}
+
+impl<C: CameraModel<f64>> MinimalSolver for P3pRansacSolver<'_, C> {
+    type Model = CameraPose;
+    const MIN_SAMPLES: usize = 3;
+
+    fn estimate(&self, sample: &[usize]) -> Vec<Self::Model> {
+        let (Some(r0), Some(r1), Some(r2)) = (
+            self.rays[sample[0]],
+            self.rays[sample[1]],
+            self.rays[sample[2]],
+        ) else {
+            return Vec::new();
+        };
+        p3p_grunert(
+            [
+                self.world[sample[0]],
+                self.world[sample[1]],
+                self.world[sample[2]],
+            ],
+            [r0, r1, r2],
+        )
+    }
+
+    fn error(&self, model: &Self::Model, idx: usize) -> f64 {
+        let q = model.transform_point(self.world[idx]);
+        self.cam.project(q).map_or(f64::INFINITY, |proj| {
+            (proj.x - self.pixels[idx].x).hypot(proj.y - self.pixels[idx].y)
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.world.len().min(self.pixels.len())
+    }
+}
+
 struct PnpRansacSolver<'a, C: CameraModel<f64>> {
     cam: &'a C,
     world: &'a [Vector3<f64>],
@@ -438,7 +479,7 @@ impl<C: CameraModel<f64>> MinimalSolver for PnpRansacSolver<'_, C> {
     fn error(&self, model: &Self::Model, idx: usize) -> f64 {
         let q = model.transform_point(self.world[idx]);
         self.cam.project(q).map_or(f64::INFINITY, |proj| {
-            ((proj.x - self.pixels[idx].x).powi(2) + (proj.y - self.pixels[idx].y).powi(2)).sqrt()
+            (proj.x - self.pixels[idx].x).hypot(proj.y - self.pixels[idx].y)
         })
     }
 
@@ -447,9 +488,11 @@ impl<C: CameraModel<f64>> MinimalSolver for PnpRansacSolver<'_, C> {
     }
 }
 
-/// Robust camera resection (`>= 6` correspondences via RANSAC + Huber-LM, or `>= 4` with `init`).
+/// Robust camera resection (`>= 4` correspondences via Grunert P3P MSAC + Huber-LM, with DLT fallback).
 ///
-/// Removes the artificial `>= 8` limit present in `ritk-spatial::sfm::resect` (`ritk#1868`).
+/// Uses minimal 3-point P3P sampling inside MSAC (immune to coplanar facade degeneracies and
+/// requiring far fewer trials at low inlier ratios than 6-point DLT), then refines on all
+/// inliers via Huber-LM and re-evaluates the final inlier set.
 #[must_use]
 pub fn resect<C: CameraModel<f64>>(
     cam: &C,
@@ -458,28 +501,73 @@ pub fn resect<C: CameraModel<f64>>(
     threshold_px: f64,
     seed: u64,
 ) -> Option<(CameraPose, Vec<usize>, f64)> {
-    if world.len() < 6 || world.len() != pixels.len() {
+    if world.len() < 4 || world.len() != pixels.len() {
         return None;
     }
-    let solver = PnpRansacSolver { cam, world, pixels };
-    let res = run_ransac::<_, Msac>(
-        &solver,
+    let rays: Vec<Option<Vector3<f64>>> = pixels
+        .iter()
+        .map(|p| cam.unproject(Point2::new(p.x, p.y)))
+        .collect();
+    let p3p_solver = P3pRansacSolver {
+        cam,
+        world,
+        pixels,
+        rays: &rays,
+    };
+    let mut best = run_ransac::<_, Msac>(
+        &p3p_solver,
         RansacConfig {
             threshold: threshold_px,
-            min_iterations: 32,
+            min_iterations: 48,
             max_iterations: 512,
             seed,
             ..RansacConfig::default()
         },
     )
-    .ok()?;
+    .ok();
+    if best.as_ref().is_none_or(|r| r.inliers.len() < 4) && world.len() >= 6 {
+        let dlt_solver = PnpRansacSolver { cam, world, pixels };
+        best = run_ransac::<_, Msac>(
+            &dlt_solver,
+            RansacConfig {
+                threshold: threshold_px,
+                min_iterations: 32,
+                max_iterations: 512,
+                seed: seed ^ 0xD17_501E,
+                ..RansacConfig::default()
+            },
+        )
+        .ok();
+    }
+    let res = best?;
     if res.inliers.len() < 4 {
         return None;
     }
     let iw: Vec<_> = res.inliers.iter().map(|&i| world[i]).collect();
     let ip: Vec<_> = res.inliers.iter().map(|&i| pixels[i]).collect();
     let (pose, rms) = refine_pnp_lm(cam, &iw, &ip, res.model, threshold_px.max(1.0), 25)?;
-    Some((pose, res.inliers, rms))
+    let refined_inliers: Vec<usize> = (0..world.len())
+        .filter(|&i| {
+            let q = pose.transform_point(world[i]);
+            cam.project(q).is_some_and(|proj| {
+                (proj.x - pixels[i].x).hypot(proj.y - pixels[i].y) <= threshold_px
+            })
+        })
+        .collect();
+    if refined_inliers.len() > res.inliers.len() {
+        let riw: Vec<_> = refined_inliers.iter().map(|&i| world[i]).collect();
+        let rip: Vec<_> = refined_inliers.iter().map(|&i| pixels[i]).collect();
+        if let Some((pose2, rms2)) = refine_pnp_lm(cam, &riw, &rip, pose, threshold_px.max(1.0), 15)
+        {
+            return Some((pose2, refined_inliers, rms2));
+        }
+    }
+    let final_inliers = if refined_inliers.len() >= res.inliers.len() {
+        refined_inliers
+    } else {
+        res.inliers
+    };
+    Some((pose, final_inliers, rms))
 }
 
 /// Infinitesimal Plane-Based Pose Estimation (`IPPE`, Collins & Bartoli, IJCV 2014).
@@ -1730,5 +1818,34 @@ mod tests {
             Vector3::new(3.0, 0.0, 0.0),
         ];
         assert!(pnp_ippe(&cam, &collinear, &px_oblique).is_empty());
+    }
+
+    #[test]
+    fn resect_p3p_succeeds_on_planar_facade_with_gross_outliers() {
+        let cam = theia_core::Pinhole::try_new(820.0, 820.0, 320.0, 240.0).unwrap();
+        let gt = CameraPose::new(
+            so3_exp(Vector3::new(0.18, -0.26, 0.07)),
+            Vector3::new(-0.4, 0.25, 4.2),
+        );
+        let mut world = Vec::new();
+        let mut pixels = Vec::new();
+        for ix in -2_i32..=2 {
+            for iy in -2_i32..=2 {
+                // Strictly coplanar facade (z == 0) where 6-pt DLT is singular.
+                let w = Vector3::new(f64::from(ix) * 0.45, f64::from(iy) * 0.35, 0.0);
+                let p = cam.project(gt.transform_point(w)).unwrap();
+                world.push(w);
+                pixels.push(Vector2::new(p.x, p.y));
+            }
+        }
+        // Corrupt 40% of correspondences into gross outliers.
+        for i in (0..world.len()).step_by(3) {
+            pixels[i] = Vector2::new(pixels[i].x + 140.0, pixels[i].y - 95.0);
+        }
+        let (pose, inliers, rms) = resect(&cam, &world, &pixels, 2.0, 123).unwrap();
+        assert!(inliers.len() >= 15, "inliers={}", inliers.len());
+        assert!(rms < 1e-3, "rms={rms}");
+        assert!(pose.rotation_angle_rad(&gt) < 1e-4);
+        assert!((pose.t - gt.t).norm() < 1e-4);
     }
 }

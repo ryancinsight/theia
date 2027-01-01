@@ -249,13 +249,25 @@ pub fn hamming_distance(a: &[u8; 32], b: &[u8; 32]) -> u32 {
 }
 
 /// L1 distance between two 128-byte `RootSIFT` descriptors.
+///
+/// Accumulates in 16-byte `u16` lanes (`128 * 255 = 32_640 <= u16::MAX`) to maximize
+/// SIMD lane width on NEON and AVX2 targets without `unsafe`.
 #[inline]
 #[must_use]
 pub fn l1_distance_128(a: &[u8; 128], b: &[u8; 128]) -> u32 {
-    a.iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| u32::from(x.abs_diff(y)))
-        .sum()
+    let mut acc = [0u16; 16];
+    let (ca, _) = a.as_chunks::<16>();
+    let (cb, _) = b.as_chunks::<16>();
+    for (xa, xb) in ca.iter().zip(cb.iter()) {
+        for k in 0..16 {
+            acc[k] += u16::from(xa[k].abs_diff(xb[k]));
+        }
+    }
+    let mut total = 0u32;
+    for v in acc {
+        total += u32::from(v);
+    }
+    total
 }
 
 /// Configuration for Lowe-style Difference-of-Gaussians (`DoG`) `RootSIFT` feature extraction.
@@ -326,9 +338,11 @@ fn blur_separable_f32(
     }
     let w_max = (w - 1) as isize;
     let h_max = (h - 1) as isize;
+    let k_len = k.len();
     for y in 0..h {
         let row = y * w;
-        for x in 0..w {
+        let left_end = r.min(w);
+        for x in 0..left_end {
             let mut acc = 0.0_f32;
             for (ki, &wt) in k.iter().enumerate() {
                 let sx = (x as isize + ki as isize - r as isize).clamp(0, w_max) as usize;
@@ -336,16 +350,46 @@ fn blur_separable_f32(
             }
             tmp[row + x] = acc;
         }
+        if w > 2 * r {
+            let src_row = &src[row..row + w];
+            let tmp_row = &mut tmp[row..row + w];
+            for (x, slot) in tmp_row.iter_mut().enumerate().take(w - r).skip(r) {
+                let base = x - r;
+                let mut acc = 0.0_f32;
+                for ki in 0..k_len {
+                    acc += src_row[base + ki] * k[ki];
+                }
+                *slot = acc;
+            }
+            for x in (w - r)..w {
+                let mut acc = 0.0_f32;
+                for (ki, &wt) in k.iter().enumerate() {
+                    let sx = (x as isize + ki as isize - r as isize).clamp(0, w_max) as usize;
+                    acc += src[row + sx] * wt;
+                }
+                tmp[row + x] = acc;
+            }
+        } else {
+            for x in left_end..w {
+                let mut acc = 0.0_f32;
+                for (ki, &wt) in k.iter().enumerate() {
+                    let sx = (x as isize + ki as isize - r as isize).clamp(0, w_max) as usize;
+                    acc += src[row + sx] * wt;
+                }
+                tmp[row + x] = acc;
+            }
+        }
     }
     for y in 0..h {
         let out_row = y * w;
-        for x in 0..w {
-            let mut acc = 0.0_f32;
-            for (ki, &wt) in k.iter().enumerate() {
-                let sy = (y as isize + ki as isize - r as isize).clamp(0, h_max) as usize;
-                acc += tmp[sy * w + x] * wt;
+        let dst_row = &mut dst[out_row..out_row + w];
+        dst_row.fill(0.0);
+        for (ki, &wt) in k.iter().enumerate() {
+            let sy = (y as isize + ki as isize - r as isize).clamp(0, h_max) as usize;
+            let src_row = &tmp[sy * w..sy * w + w];
+            for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
+                *d += s * wt;
             }
-            dst[out_row + x] = acc;
         }
     }
 }
@@ -361,23 +405,6 @@ fn downsample_half_f32(src: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usi
         }
     }
     (dst, nw, nh)
-}
-
-fn sample_f32_bilinear(plane: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
-    if w == 0 || h == 0 {
-        return 0.0;
-    }
-    let fx = x.clamp(0.0, (w - 1) as f32);
-    let fy = y.clamp(0.0, (h - 1) as f32);
-    let x0 = fx.floor() as usize;
-    let y0 = fy.floor() as usize;
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
-    let dx = fx - x0 as f32;
-    let dy = fy - y0 as f32;
-    let top = plane[y0 * w + x0] * (1.0 - dx) + plane[y0 * w + x1] * dx;
-    let bot = plane[y1 * w + x0] * (1.0 - dx) + plane[y1 * w + x1] * dx;
-    top * (1.0 - dy) + bot * dy
 }
 
 fn solve_3x3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
@@ -491,10 +518,10 @@ fn rotated_root_sift_descriptor(
             if bx <= -1.0 || bx >= 4.0 || by <= -1.0 || by >= 4.0 {
                 continue;
             }
-            let gx = sample_f32_bilinear(plane, w, h, x as f32 + 1.0, y as f32)
-                - sample_f32_bilinear(plane, w, h, x as f32 - 1.0, y as f32);
-            let gy = sample_f32_bilinear(plane, w, h, x as f32, y as f32 + 1.0)
-                - sample_f32_bilinear(plane, w, h, x as f32, y as f32 - 1.0);
+            let xu = x as usize;
+            let yu = y as usize;
+            let gx = plane[yu * w + xu + 1] - plane[yu * w + xu - 1];
+            let gy = plane[(yu + 1) * w + xu] - plane[(yu - 1) * w + xu];
             let mag = (gx * gx + gy * gy).sqrt() * (-(rx * rx + ry * ry) * inv_sig2).exp();
             let rel_ang = (gy.atan2(gx) - angle).rem_euclid(2.0 * core::f32::consts::PI);
             let bo = rel_ang * (8.0 / (2.0 * core::f32::consts::PI));

@@ -42,8 +42,11 @@ impl DescriptorMetric<[u8; 128]> for L1Sift128 {
 }
 
 /// Match descriptors under compile-time metric `M` with Lowe ratio test and mutual cross-check.
+///
+/// Parallelizes automatically via `moirai::Adaptive` for non-trivial descriptor sets using a
+/// deterministic two-pass mutual check with exact tie-breaking (bitwise identical to sequential).
 #[must_use]
-pub fn match_descriptors<D, M: DescriptorMetric<D>>(
+pub fn match_descriptors<D: Sync, M: DescriptorMetric<D>>(
     query: &[D],
     train: &[D],
     max_distance: u32,
@@ -52,6 +55,18 @@ pub fn match_descriptors<D, M: DescriptorMetric<D>>(
     if query.is_empty() || train.is_empty() || !ratio.is_finite() || ratio <= 0.0 {
         return Vec::new();
     }
+    if query.len().saturating_mul(train.len()) < 16_384 {
+        return match_descriptors_sequential::<D, M>(query, train, max_distance, ratio);
+    }
+    match_descriptors_parallel::<D, M>(query, train, max_distance, ratio)
+}
+
+fn match_descriptors_sequential<D, M: DescriptorMetric<D>>(
+    query: &[D],
+    train: &[D],
+    max_distance: u32,
+    ratio: f32,
+) -> Vec<FeatureMatch> {
     let mut best_col: Vec<Option<(u32, usize)>> = vec![None; train.len()];
     let mut rows = Vec::new();
     for (qi, qd) in query.iter().enumerate() {
@@ -84,6 +99,89 @@ pub fn match_descriptors<D, M: DescriptorMetric<D>>(
             query_idx,
             train_idx,
             distance,
+        })
+        .collect()
+}
+
+fn match_descriptors_parallel<D: Sync, M: DescriptorMetric<D>>(
+    query: &[D],
+    train: &[D],
+    max_distance: u32,
+    ratio: f32,
+) -> Vec<FeatureMatch> {
+    let ratio_f64 = f64::from(ratio);
+    let max_d_u64 = u64::from(max_distance);
+    let single_train = train.len() == 1;
+
+    // Pass 1 (parallel over query rows): nearest + second-nearest + Lowe ratio filter.
+    let candidates: Vec<Option<(usize, u32)>> =
+        moirai::map_collect_index_with::<moirai::Adaptive, _, _>(query.len(), |qi| {
+            let qd = &query[qi];
+            let (mut best, mut second, mut best_j) = (u64::MAX, u64::MAX, 0usize);
+            for (ti, td) in train.iter().enumerate() {
+                let d = u64::from(M::distance(qd, td));
+                if d < best {
+                    second = best;
+                    best = d;
+                    best_j = ti;
+                } else if d < second {
+                    second = d;
+                }
+            }
+            if best <= max_d_u64
+                && (single_train || (best as f64) < ratio_f64 * (second as f64))
+                && let Ok(dist_u32) = u32::try_from(best)
+            {
+                Some((best_j, dist_u32))
+            } else {
+                None
+            }
+        });
+
+    // Collapse duplicate `train_idx` candidates to the single best `(dist, query_idx)` per train
+    // descriptor BEFORE mutual verification. Prevents an `O(|query|^2)` blowup when `train.len() == 1`
+    // or many queries collide on identical descriptors, while preserving exact tie-breaking.
+    let mut best_for_train: Vec<(u32, usize)> = vec![(u32::MAX, usize::MAX); train.len()];
+    for (qi, opt) in candidates.into_iter().enumerate() {
+        if let Some((ti, dist)) = opt {
+            let cur = best_for_train[ti];
+            if cur.1 == usize::MAX || dist < cur.0 || (dist == cur.0 && qi < cur.1) {
+                best_for_train[ti] = (dist, qi);
+            }
+        }
+    }
+    let mut rows: Vec<(usize, usize, u32)> = best_for_train
+        .into_iter()
+        .enumerate()
+        .filter_map(|(ti, (dist, qi))| (qi != usize::MAX).then_some((qi, ti, dist)))
+        .collect();
+    rows.sort_unstable_by_key(|&(qi, _, _)| qi);
+
+    // Pass 2 (parallel over unique per-train winners only): exact mutual cross-check with early exit.
+    let keep: Vec<bool> =
+        moirai::map_collect_index_with::<moirai::Adaptive, _, _>(rows.len(), |k| {
+            let (qi, ti, best_d) = rows[k];
+            let td = &train[ti];
+            for (q2, qd2) in query.iter().enumerate() {
+                if q2 == qi {
+                    continue;
+                }
+                let d = M::distance(qd2, td);
+                if d < best_d || (d == best_d && q2 < qi) {
+                    return false;
+                }
+            }
+            true
+        });
+
+    rows.into_iter()
+        .zip(keep)
+        .filter_map(|((query_idx, train_idx, distance), ok)| {
+            ok.then_some(FeatureMatch {
+                query_idx,
+                train_idx,
+                distance,
+            })
         })
         .collect()
 }
@@ -240,5 +338,88 @@ mod tests {
         }];
         assert!(filter_motion_coherent(&mm, &pts, &pts, -1.0, 1).is_empty());
         assert!(filter_motion_coherent(&mm, &pts, &pts, f64::NAN, 1).is_empty());
+    }
+
+    #[test]
+    fn parallel_matcher_matches_sequential_reference_with_ties() {
+        let mut q = Vec::with_capacity(200);
+        let mut t = Vec::with_capacity(200);
+        for i in 0..200u8 {
+            let mut d = [0u8; 128];
+            for (k, slot) in d.iter_mut().enumerate() {
+                *slot = i.wrapping_mul(17).wrapping_add((k as u8).wrapping_mul(7));
+            }
+            q.push(d);
+            t.push(d);
+        }
+        // Duplicate query 0 at index 1 to test tie-breaking (lowest query index wins).
+        q[1] = q[0];
+        let par = match_sift(&q, &t, 2500, 0.85);
+        // Sequential reference on the exact same inputs.
+        let mut best_col: Vec<Option<(u32, usize)>> = vec![None; t.len()];
+        let mut rows = Vec::new();
+        for (qi, qd) in q.iter().enumerate() {
+            let (mut best, mut second, mut best_j) = (u64::MAX, u64::MAX, None);
+            for (ti, td) in t.iter().enumerate() {
+                let d = L1Sift128::distance(qd, td);
+                let du = u64::from(d);
+                if du < best {
+                    second = best;
+                    best = du;
+                    best_j = Some(ti);
+                } else if du < second {
+                    second = du;
+                }
+                if best_col[ti].is_none_or(|(cd, _)| d < cd) {
+                    best_col[ti] = Some((d, qi));
+                }
+            }
+            if let Some(bj) = best_j
+                && best <= 2500
+                && (best as f64) < 0.85_f64 * (second as f64)
+            {
+                rows.push((qi, bj, best as u32));
+            }
+        }
+        let seq: Vec<FeatureMatch> = rows
+            .into_iter()
+            .filter(|&(qi, ti, _)| best_col[ti].is_some_and(|(_, owner)| owner == qi))
+            .map(|(query_idx, train_idx, distance)| FeatureMatch {
+                query_idx,
+                train_idx,
+                distance,
+            })
+            .collect();
+        assert_eq!(par, seq);
+        assert!(par.iter().any(|m| m.query_idx == 0 && m.train_idx == 0));
+        assert!(!par.iter().any(|m| m.query_idx == 1 && m.train_idx == 0));
+    }
+
+    #[test]
+    fn parallel_matcher_handles_single_train_and_all_zero_duplicates_in_linear_time() {
+        // 20_000 queries vs 1 train crosses the 16_384 parallel threshold: collapsing per-train
+        // winners prevents O(|query|^2) work and preserves lowest-index tie-breaking.
+        let mut q = vec![10u8; 20_000];
+        q[12_345] = 0;
+        q[19_999] = 0;
+        let t = [0u8];
+        let m = match_descriptors::<u8, AbsDiffU8>(&q, &t, 50, 0.8);
+        assert_eq!(
+            m,
+            vec![FeatureMatch {
+                query_idx: 12_345,
+                train_idx: 0,
+                distance: 0,
+            }]
+        );
+
+        // Identical all-zero descriptors across the 16_383 / 16_384 threshold with ratio = 1.0:
+        // ratio test requires strict `<`, so best == second == 0 produces zero matches in both paths.
+        let zq_seq = vec![[0u8; 128]; 128];
+        let zt_seq = vec![[0u8; 128]; 127]; // 16_256 < 16_384
+        let zq_par = vec![[0u8; 128]; 128];
+        let zt_par = vec![[0u8; 128]; 128]; // 16_384 >= 16_384
+        assert!(match_sift(&zq_seq, &zt_seq, 2500, 1.0).is_empty());
+        assert!(match_sift(&zq_par, &zt_par, 2500, 1.0).is_empty());
     }
 }

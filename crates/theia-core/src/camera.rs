@@ -17,6 +17,9 @@ pub trait CameraModel<T: RealField>: Clone + Copy + Send + Sync {
     /// Number of intrinsic + distortion scalar parameters.
     const NUM_PARAMS: usize;
 
+    /// Indices of `(cx, cy)` inside the flat parameter vector written by [`Self::write_params`].
+    const PRINCIPAL_POINT_INDICES: [usize; 2] = [2, 3];
+
     /// Project a 3-D point in camera coordinates onto pixel coordinates.
     /// Returns `None` if the point lies at or behind the camera plane (`z <= 0`).
     fn project(&self, p_cam: Vector3<T>) -> Option<Point2<T>>;
@@ -257,6 +260,7 @@ impl<T: RealField> SimpleRadial<T> {
 
 impl<T: RealField> CameraModel<T> for SimpleRadial<T> {
     const NUM_PARAMS: usize = 4;
+    const PRINCIPAL_POINT_INDICES: [usize; 2] = [1, 2];
 
     #[inline]
     fn project(&self, p_cam: Vector3<T>) -> Option<Point2<T>> {
@@ -896,6 +900,7 @@ impl<T: RealField> DivisionModel<T> {
 
 impl<T: RealField> CameraModel<T> for DivisionModel<T> {
     const NUM_PARAMS: usize = 4;
+    const PRINCIPAL_POINT_INDICES: [usize; 2] = [1, 2];
 
     fn project(&self, p_cam: Vector3<T>) -> Option<Point2<T>> {
         if !(p_cam.z > T::ZERO && p_cam.x.is_finite() && p_cam.y.is_finite() && p_cam.z.is_finite())
@@ -1255,5 +1260,32 @@ mod tests {
             KannalaBrandtFisheye::try_new(400.0, f64::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0).is_err()
         );
         assert!(DivisionModel::try_new(0.0, 0.0, 0.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn principal_point_param_indices_match_write_params_layout() {
+        fn verify_pp<C: CameraModel<f64>>(cam: C) {
+            let mut params = [0.0_f64; 9];
+            cam.write_params(&mut params);
+            let [ix, iy] = C::PRINCIPAL_POINT_INDICES;
+            let (cx, cy) = cam.principal_point();
+            assert_eq!((params[ix], params[iy]), (cx, cy));
+        }
+
+        assert_eq!(Pinhole::<f64>::PRINCIPAL_POINT_INDICES, [2, 3]);
+        assert_eq!(SimpleRadial::<f64>::PRINCIPAL_POINT_INDICES, [1, 2]);
+        assert_eq!(DivisionModel::<f64>::PRINCIPAL_POINT_INDICES, [1, 2]);
+        assert_eq!(BrownConrady::<f64>::PRINCIPAL_POINT_INDICES, [2, 3]);
+        assert_eq!(KannalaBrandtFisheye::<f64>::PRINCIPAL_POINT_INDICES, [2, 3]);
+
+        verify_pp(Pinhole::try_new(800.0, 810.0, 321.5, 241.5).unwrap());
+        verify_pp(SimpleRadial::try_new(800.0, 321.5, 241.5, -0.05).unwrap());
+        verify_pp(DivisionModel::try_new(800.0, 321.5, 241.5, -0.02).unwrap());
+        verify_pp(
+            BrownConrady::try_new(800.0, 810.0, 321.5, 241.5, -0.1, 0.01, 0.0, 0.0, 0.0).unwrap(),
+        );
+        verify_pp(
+            KannalaBrandtFisheye::try_new(400.0, 405.0, 321.5, 241.5, 0.0, 0.0, 0.0, 0.0).unwrap(),
+        );
     }
 }

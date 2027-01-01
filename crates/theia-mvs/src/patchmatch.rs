@@ -2,7 +2,7 @@
 //! (Bleyer et al., BMVC 2011; Galliani et al., ICCV 2015; Schönberger et al., COLMAP ECCV 2016)
 //! with deterministic per-pixel `tyche-core` sampling and exact plane-induced patch warps.
 
-use leto::{Point2, Vector3};
+use leto::{FixedMatrix, Point2, Vector3};
 use theia_core::{CameraModel, CameraPose, DeterministicRng, GrayImage, MaskPredicate};
 
 /// A calibrated source view paired with its world-to-camera pose for `N`-view `PatchMatch` MVS.
@@ -106,18 +106,23 @@ fn pixel_seed(base: u64, phase: u64, x: usize, y: usize) -> u64 {
 }
 
 /// Precomputed per-source-view data for `N`-view `PatchMatch` evaluation.
+///
+/// Stores only the 3×3 relative rotation and 3-vector translation (`96 bytes`) rather than a
+/// per-pixel rotated ray buffer (`32 * W * H` bytes per source), eliminating tens of megabytes
+/// of cache-thrashing scratch allocations.
 struct PreparedSourceView<'a> {
     raw: &'a [u8],
     w: usize,
     h: usize,
-    rot_rays: Vec<Option<Vector3<f64>>>,
+    rel_r: FixedMatrix<f64, 3, 3>,
     rel_t: Vector3<f64>,
 }
 
-/// Precomputed per-pixel ray and multi-view image buffers shared across `PatchMatch` evaluations.
+/// Precomputed per-pixel ray, reference patch `(mean, std)`, and multi-view image buffers.
 struct PatchMatchContext<'a, C: CameraModel<f64>> {
     cam: &'a C,
     ref_raw: &'a [u8],
+    ref_stats: &'a [(f64, f64)],
     sources: Vec<PreparedSourceView<'a>>,
     w: usize,
     h: usize,
@@ -125,55 +130,87 @@ struct PatchMatchContext<'a, C: CameraModel<f64>> {
     radius: isize,
 }
 
-/// Evaluate ZNCC photometric consistency against a single prepared source view.
-fn eval_slanted_zncc_single<C: CameraModel<f64>>(
-    ctx: &PatchMatchContext<'_, C>,
-    src: &PreparedSourceView<'_>,
+/// Reference patch center, precomputed statistics, and slanted-plane parameters.
+#[derive(Clone, Copy)]
+struct PatchPlaneQuery {
     cx: usize,
     cy: usize,
     d_plane: f64,
     normal: Vector3<f64>,
+    mean_r: f64,
+    std_r: f64,
+}
+
+/// Evaluate ZNCC photometric consistency against a single prepared source view using
+/// precomputed reference patch `(mean_r, std_r)` and the exact 3×3 plane-induced homography
+/// `H = R_rel + (t_rel * n^T) / d_plane` (avoiding per-pixel depth division & dot product).
+fn eval_slanted_zncc_single<C: CameraModel<f64>>(
+    ctx: &PatchMatchContext<'_, C>,
+    src: &PreparedSourceView<'_>,
+    query: &PatchPlaneQuery,
 ) -> Option<f64> {
-    let mut sum_r = 0.0_f64;
+    let rad = ctx.radius;
+    let cxi = query.cx as isize;
+    let cyi = query.cy as isize;
+    let wi = ctx.w as isize;
+    let hi = ctx.h as isize;
+    if cxi - rad < 0 || cxi + rad >= wi || cyi - rad < 0 || cyi + rad >= hi {
+        return None;
+    }
+
+    // Fast early cheirality reject at the 4 patch corners; per-pixel cheirality is also verified
+    // inside the loop so nonlinear/fisheye distortion lenses never flip sign on bowed patch edges.
+    let y_lo = (cyi - rad) as usize * ctx.w;
+    let y_hi = (cyi + rad) as usize * ctx.w;
+    let x_lo = (cxi - rad) as usize;
+    let x_hi = (cxi + rad) as usize;
+    for corner in [y_lo + x_lo, y_lo + x_hi, y_hi + x_lo, y_hi + x_hi] {
+        let rp = ctx.rays[corner]?;
+        if query.normal.dot(rp) >= -1e-6 {
+            return None;
+        }
+    }
+
+    // Exact plane-induced homography in camera-ray coordinates:
+    //   p_src = (d_plane / (n · ray_p)) * H * ray_p,  where H = rel_r + (rel_t * n^T) / d_plane.
+    // Because `d_plane < 0` and `n · ray_p < 0`, the positive scalar factor `zp = d_plane / (n · ray_p)`
+    // cancels identically under projective division in `cam.project(...)`.
+    let inv_d = 1.0 / query.d_plane;
+    let n_scaled = query.normal * inv_d;
+    let t = src.rel_t;
+    let r = src.rel_r;
+    let h00 = r[(0, 0)] + t.x * n_scaled.x;
+    let h01 = r[(0, 1)] + t.x * n_scaled.y;
+    let h02 = r[(0, 2)] + t.x * n_scaled.z;
+    let h10 = r[(1, 0)] + t.y * n_scaled.x;
+    let h11 = r[(1, 1)] + t.y * n_scaled.y;
+    let h12 = r[(1, 2)] + t.y * n_scaled.z;
+    let h20 = r[(2, 0)] + t.z * n_scaled.x;
+    let h21 = r[(2, 1)] + t.z * n_scaled.y;
+    let h22 = r[(2, 2)] + t.z * n_scaled.z;
+
     let mut sum_s = 0.0_f64;
-    let mut sum_rr = 0.0_f64;
     let mut sum_ss = 0.0_f64;
     let mut sum_rs = 0.0_f64;
     let mut count = 0_usize;
 
-    let cxi = cx as isize;
-    let cyi = cy as isize;
-    let wi = ctx.w as isize;
-    let hi = ctx.h as isize;
-    for dy in -ctx.radius..=ctx.radius {
-        let py = cyi + dy;
-        if py < 0 || py >= hi {
-            return None;
-        }
-        let row_off = py as usize * ctx.w;
-        for dx in -ctx.radius..=ctx.radius {
-            let px = cxi + dx;
-            if px < 0 || px >= wi {
-                return None;
-            }
-            let pidx = row_off + px as usize;
+    for py in (cyi - rad) as usize..=(cyi + rad) as usize {
+        let row_off = py * ctx.w;
+        for px in x_lo..=x_hi {
+            let pidx = row_off + px;
             let ray_p = ctx.rays[pidx]?;
-            let denom = normal.dot(ray_p);
-            if denom >= -1e-6 {
+            if query.normal.dot(ray_p) >= -1e-6 {
                 return None;
             }
-            let zp = d_plane / denom;
-            if !zp.is_finite() || zp <= 1e-6 {
-                return None;
-            }
-            let rot_ray = src.rot_rays[pidx]?;
-            let p_src = rot_ray * zp + src.rel_t;
+            let p_src = Vector3::new(
+                h00 * ray_p.x + h01 * ray_p.y + h02 * ray_p.z,
+                h10 * ray_p.x + h11 * ray_p.y + h12 * ray_p.z,
+                h20 * ray_p.x + h21 * ray_p.y + h22 * ray_p.z,
+            );
             let uv_src = ctx.cam.project(p_src)?;
-            let vr = f64::from(*ctx.ref_raw.get(pidx)?);
+            let vr = f64::from(ctx.ref_raw[pidx]) - query.mean_r;
             let vs = sample_bilinear_raw(src.raw, src.w, src.h, uv_src.x, uv_src.y)?;
-            sum_r += vr;
             sum_s += vs;
-            sum_rr += vr * vr;
             sum_ss += vs * vs;
             sum_rs += vr * vs;
             count += 1;
@@ -183,12 +220,11 @@ fn eval_slanted_zncc_single<C: CameraModel<f64>>(
         return None;
     }
     let inv_n = 1.0 / count as f64;
-    let mean_r = sum_r * inv_n;
     let mean_s = sum_s * inv_n;
-    let var_r = (sum_rr * inv_n - mean_r * mean_r).max(0.0);
     let var_s = (sum_ss * inv_n - mean_s * mean_s).max(0.0);
-    let cov = sum_rs * inv_n - mean_r * mean_s;
-    let denom = (var_r * var_s).sqrt();
+    // Since `sum(vr) == 0`, `cov = sum(vr * (vs - mean_s)) / n = sum(vr * vs) / n`.
+    let cov = sum_rs * inv_n;
+    let denom = query.std_r * var_s.sqrt();
     (denom > 1e-4).then_some((cov / denom).clamp(-1.0, 1.0))
 }
 
@@ -206,16 +242,28 @@ fn eval_slanted_zncc_multiview<C: CameraModel<f64>>(
     if !z.is_finite() || z <= 1e-6 {
         return None;
     }
-    let ray0 = ctx.rays[cy * ctx.w + cx]?;
+    let pidx0 = cy * ctx.w + cx;
+    let (mean_r, std_r) = ctx.ref_stats[pidx0];
+    if std_r <= 1e-3 {
+        return None;
+    }
+    let ray0 = ctx.rays[pidx0]?;
     let denom0 = normal.dot(ray0);
     // Physically exact viewing-angle check: surface normal must face the viewing ray (works off-axis).
     if !denom0.is_finite() || denom0 >= -0.1 * ray0.norm() {
         return None;
     }
-    let d_plane = z * denom0;
+    let query = PatchPlaneQuery {
+        cx,
+        cy,
+        d_plane: z * denom0,
+        normal,
+        mean_r,
+        std_r,
+    };
 
     if ctx.sources.len() == 1 {
-        return eval_slanted_zncc_single(ctx, &ctx.sources[0], cx, cy, d_plane, normal);
+        return eval_slanted_zncc_single(ctx, &ctx.sources[0], &query);
     }
 
     // Evaluate occlusion-robust `N`-view ZNCC score for slanted plane `(z, normal)` at `(cx, cy)`.
@@ -224,7 +272,7 @@ fn eval_slanted_zncc_multiview<C: CameraModel<f64>>(
         let mut buf = [0.0_f64; 16];
         let mut len = 0usize;
         for src in &ctx.sources {
-            if let Some(sc) = eval_slanted_zncc_single(ctx, src, cx, cy, d_plane, normal) {
+            if let Some(sc) = eval_slanted_zncc_single(ctx, src, &query) {
                 buf[len] = sc;
                 len += 1;
             }
@@ -241,7 +289,7 @@ fn eval_slanted_zncc_multiview<C: CameraModel<f64>>(
 
     let mut view_scores = Vec::with_capacity(ctx.sources.len());
     for src in &ctx.sources {
-        if let Some(sc) = eval_slanted_zncc_single(ctx, src, cx, cy, d_plane, normal) {
+        if let Some(sc) = eval_slanted_zncc_single(ctx, src, &query) {
             view_scores.push(sc);
         }
     }
@@ -275,6 +323,7 @@ impl Default for PlaneState {
 #[derive(Clone, Default)]
 pub struct PatchMatchWorkspace {
     rays: Vec<Option<Vector3<f64>>>,
+    ref_stats: Vec<(f64, f64)>,
     active: Vec<bool>,
     state: Vec<PlaneState>,
     next_state: Vec<PlaneState>,
@@ -392,18 +441,51 @@ pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicat
         }
     }
 
+    // Precompute per-pixel reference patch `(mean, std)` once and deactivate flat/textureless
+    // patches (e.g., uniform backgrounds) where ZNCC variance is zero.
+    let ref_raw = ref_img.as_raw();
+    let mut ref_stats = core::mem::take(&mut ws.ref_stats);
+    ref_stats.clear();
+    ref_stats.resize(n_pix, (0.0_f64, 0.0_f64));
+    let side = (2 * rad + 1) as f64;
+    let inv_patch_n = 1.0 / (side * side);
+    for y in rad..h.saturating_sub(rad) {
+        let row_idx = y * w;
+        for x in rad..w.saturating_sub(rad) {
+            let idx = row_idx + x;
+            if !active[idx] {
+                continue;
+            }
+            let mut sr = 0.0_f64;
+            let mut srr = 0.0_f64;
+            for py in (y - rad)..=(y + rad) {
+                let prow = py * w;
+                for px in (x - rad)..=(x + rad) {
+                    let v = f64::from(ref_raw[prow + px]);
+                    sr += v;
+                    srr += v * v;
+                }
+            }
+            let mean = sr * inv_patch_n;
+            let std = (srr * inv_patch_n - mean * mean).max(0.0).sqrt();
+            if std <= 1e-3 {
+                active[idx] = false;
+            } else {
+                ref_stats[idx] = (mean, std);
+            }
+        }
+    }
+
     let prepared_sources: Vec<PreparedSourceView<'_>> = sources
         .iter()
         .map(|sv| {
             let rel_r = sv.pose.r * ref_pose.r.transpose();
             let rel_t = sv.pose.t - rel_r * ref_pose.t;
-            let rot_rays: Vec<Option<Vector3<f64>>> =
-                rays.iter().map(|opt| opt.map(|r| rel_r * r)).collect();
             PreparedSourceView {
                 raw: sv.image.as_raw(),
                 w: sv.image.width() as usize,
                 h: sv.image.height() as usize,
-                rot_rays,
+                rel_r,
                 rel_t,
             }
         })
@@ -411,7 +493,8 @@ pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicat
 
     let ctx = PatchMatchContext {
         cam,
-        ref_raw: ref_img.as_raw(),
+        ref_raw,
+        ref_stats: &ref_stats,
         sources: prepared_sources,
         w,
         h,
@@ -589,6 +672,7 @@ pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicat
         }
     }
     ws.rays = ctx.rays;
+    ws.ref_stats = ref_stats;
     ws.active = active;
     ws.state = state;
     ws.next_state = next_state;
@@ -885,5 +969,102 @@ mod tests {
         for (&a, &b) in ws1.depth.iter().zip(ws2.depth.iter()) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
+    }
+
+    #[test]
+    fn patchmatch_low_contrast_zncc_has_no_f32_truncation_bias() {
+        // Low-contrast 7x7 patch around value 200 with 1 pixel differing by +1 (mean = 200 + 1/49,
+        // std ≈ 0.1414). Storing `mean` as f32 previously leaked `sum(vr) * mean_s` into `cov`.
+        let (w, h) = (15_usize, 15_usize);
+        let cam = Pinhole::try_new(100.0, 100.0, 7.0, 7.0).unwrap();
+        let mut ref_raw = vec![200u8; w * h];
+        let mut src_raw = vec![200u8; w * h];
+        ref_raw[7 * w + 7] = 201;
+        // Anti-correlated source patch: exact ZNCC must be -1.0, never biased toward +1.0!
+        src_raw[7 * w + 7] = 199;
+        let rays: Vec<Option<Vector3<f64>>> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let r = cam.unproject(Point2::new(x as f64, y as f64))?;
+                Some(r * (1.0 / r.z))
+            })
+            .collect();
+        let mut ref_stats = vec![(0.0_f64, 0.0_f64); w * h];
+        let mean: f64 = (48.0 * 200.0 + 201.0) / 49.0;
+        let var: f64 = (48.0 * (200.0 - mean).powi(2) + (201.0 - mean).powi(2)) / 49.0;
+        ref_stats[7 * w + 7] = (mean, var.sqrt());
+        let ctx = PatchMatchContext {
+            cam: &cam,
+            ref_raw: &ref_raw,
+            ref_stats: &ref_stats,
+            sources: vec![PreparedSourceView {
+                raw: &src_raw,
+                w,
+                h,
+                rel_r: CameraPose::identity().r,
+                rel_t: Vector3::zeros(),
+            }],
+            w,
+            h,
+            rays,
+            radius: 3,
+        };
+        let sc = eval_slanted_zncc_multiview(&ctx, 7, 7, 2.0, Vector3::new(0.0, 0.0, -1.0))
+            .expect("valid anti-correlated ZNCC");
+        assert!(
+            (sc + 1.0).abs() < 1e-6,
+            "expected exact anti-correlated ZNCC = -1.0, got {sc}"
+        );
+    }
+
+    #[test]
+    fn patchmatch_rejects_grazing_interior_ray_even_when_corners_pass() {
+        // Construct a synthetic ray field mimicking barrel lens curvature where all 4 corners
+        // satisfy `n · ray < -1e-6` while the interior bows past `n · ray >= 0`.
+        let (w, h) = (9_usize, 9_usize);
+        let cam = Pinhole::try_new(100.0, 100.0, 4.0, 4.0).unwrap();
+        let mut raw = vec![100u8; w * h];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = 100 + ((i * 17) % 50) as u8;
+        }
+        let mut rays = vec![Some(Vector3::new(0.0, 0.0, 1.0)); w * h];
+        // Normal nearly vertical (+y, tiny -z): corners have y = -0.2 (n · ray < 0),
+        // while interior pixel (4, 1) bows to y = +0.2 (n · ray > 0).
+        for y in 0..h {
+            for x in 0..w {
+                rays[y * w + x] = Some(Vector3::new(0.0, -0.2, 1.0));
+            }
+        }
+        rays[w + 4] = Some(Vector3::new(0.0, 0.2, 1.0));
+        let ref_stats = vec![(120.0_f64, 15.0_f64); w * h];
+        let ctx = PatchMatchContext {
+            cam: &cam,
+            ref_raw: &raw,
+            ref_stats: &ref_stats,
+            sources: vec![PreparedSourceView {
+                raw: &raw,
+                w,
+                h,
+                rel_r: CameraPose::identity().r,
+                rel_t: Vector3::new(0.1, 0.0, 0.0),
+            }],
+            w,
+            h,
+            rays,
+            radius: 3,
+        };
+        let n = Vector3::new(0.0, 0.995, -0.1).normalize();
+        let query = PatchPlaneQuery {
+            cx: 4,
+            cy: 4,
+            d_plane: -0.5,
+            normal: n,
+            mean_r: 120.0,
+            std_r: 15.0,
+        };
+        assert!(
+            eval_slanted_zncc_single(&ctx, &ctx.sources[0], &query).is_none(),
+            "patch with interior behind-plane ray must be rejected"
+        );
     }
 }

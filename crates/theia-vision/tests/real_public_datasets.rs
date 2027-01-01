@@ -28,7 +28,8 @@ use theia::calib::{
     essential_8pt, find_essential_ransac, find_homography_ransac, triangulate_two_view,
 };
 use theia::core::{
-    CameraModel, CameraPose, DeterministicRng, FullFrame, GrayImage, HuberLoss, Pinhole, so3_exp,
+    CameraModel, CameraPose, DeterministicRng, FullFrame, GrayImage, HuberLoss, Pinhole,
+    SimpleRadial, so3_exp,
 };
 use theia::features::{
     Hamming256, L1Sift128, corner_subpix, extract_orb, extract_sift, match_descriptors,
@@ -39,8 +40,14 @@ use theia::imgproc::{
     rgb_to_gray_rec709,
 };
 use theia::localize::{PointToPlane, SurfacePoint, icp_align, localize_device_from_cad};
-use theia::mvs::{SgmConfig, stereo_sgm};
-use theia::sfm::{BalProblem, DenseCholesky, IterativePcg, SparseLu};
+use theia::mvs::{
+    PatchMatchConfig, PatchMatchWorkspace, SgmConfig, SourceView, SparseTsdfConfig,
+    SparseTsdfVolume, patchmatch_mvs_with_workspace, stereo_sgm,
+};
+use theia::sfm::{
+    BalProblem, DenseCholesky, IncrementalSfmConfig, IterativePcg, SparseLu, build_tracks,
+    run_incremental_sfm,
+};
 
 const PNG_LIMITS: DecodeLimits = DecodeLimits {
     max_encoded_bytes: 64 * 1024 * 1024,
@@ -551,6 +558,59 @@ fn tier2_openmvg_sceaux_castle_11_exif_photos_sfm() {
         pairs_ok >= 7,
         "expected >= 7/{total_pairs} strong consecutive Sceaux Castle pairs, got {pairs_ok}"
     );
+
+    // End-to-end marker-free self-calibrating incremental SfM across all 11 views.
+    let descs: Vec<Vec<[u8; 128]>> = feats
+        .iter()
+        .map(|fs| fs.iter().map(|f| f.descriptor).collect())
+        .collect();
+    let mut all_matches = Vec::new();
+    for i in 0..feats.len() {
+        for j in (i + 1)..(i + 4).min(feats.len()) {
+            let ms = match_descriptors::<[u8; 128], L1Sift128>(&descs[i], &descs[j], 2500, 0.8);
+            for m in ms {
+                all_matches.push((i, m.query_idx, j, m.train_idx, m.distance));
+            }
+        }
+    }
+    let view_sizes: Vec<usize> = feats.iter().map(Vec::len).collect();
+    let raw_tracks = build_tracks(&view_sizes, &all_matches, 2);
+    let tracks_px: Vec<Vec<(usize, [f64; 2])>> = raw_tracks
+        .iter()
+        .map(|t| {
+            t.iter()
+                .map(|&(vi, ki)| (vi, [feats[vi][ki].keypoint.x, feats[vi][ki].keypoint.y]))
+                .collect()
+        })
+        .collect();
+    let init_cam = SimpleRadial::try_new(
+        f_px,
+        f64::from(grays[0].width()) * 0.5,
+        f64::from(grays[0].height()) * 0.5,
+        0.0,
+    )
+    .unwrap();
+    let anchors = vec![None; grays.len()];
+    let (_scene, sfm_rep) = run_incremental_sfm(
+        init_cam,
+        &tracks_px,
+        grays.len(),
+        &anchors,
+        DenseCholesky,
+        IncrementalSfmConfig::default(),
+    )
+    .expect("SceauxCastle incremental SfM");
+    println!(
+        "[tier2 SceauxCastle IncrementalSfM] reg={}/{} pts={} rms={:.3} px f={:.2} k1={:.4}",
+        sfm_rep.registered_views,
+        grays.len(),
+        sfm_rep.num_points,
+        sfm_rep.final_rms_px,
+        sfm_rep.refined_camera.f,
+        sfm_rep.refined_camera.k1
+    );
+    assert_eq!(sfm_rep.registered_views, grays.len());
+    assert!(sfm_rep.num_points >= 1500 && sfm_rep.final_rms_px < 1.5);
 }
 
 #[test]
@@ -875,4 +935,365 @@ fn tier2_coeus_real_superpoint_lightglue_and_xfeat_on_graf() {
         xf_matches.len(),
     );
     assert!(xf_inliers >= 25 && x_mean_err < 5.0);
+}
+
+#[test]
+#[ignore = "requires middlebury_dino_ring in tier2 cache"]
+fn tier2_middlebury_dino_ring_calibrated_mvs_and_tsdf_mesh() {
+    let dir = tier2_dir().join("middlebury_dino_ring").join("dinoRing");
+    let views = parse_temple_par(&dir.join("dinoR_par.txt"));
+    let n_sel = 12usize;
+    let step = views.len() / n_sel;
+    let imgs: Vec<GrayImage> = (0..n_sel)
+        .map(|i| resize_area_gray(&decode_png_gray(&dir.join(&views[i * step].0)), 320, 240))
+        .collect();
+    let cam0 = views[0].1;
+    let half_cam =
+        Pinhole::try_new(cam0.fx * 0.5, cam0.fy * 0.5, cam0.cx * 0.5, cam0.cy * 0.5).unwrap();
+    let mut ws = PatchMatchWorkspace::new();
+    let mut tsdf = SparseTsdfVolume::new(SparseTsdfConfig {
+        voxel_size: 0.0025,
+        truncation: 0.010,
+        max_blocks: 16_384,
+        max_weight: 64.0,
+    });
+    let mut total_valid = 0usize;
+    for i in 0..n_sel {
+        let src_ids = [
+            (i + n_sel - 2) % n_sel,
+            (i + n_sel - 1) % n_sel,
+            (i + 1) % n_sel,
+            (i + 2) % n_sel,
+        ];
+        let srcs: Vec<SourceView<'_>> = src_ids
+            .iter()
+            .map(|&s| SourceView {
+                image: &imgs[s],
+                pose: views[s * step].2,
+            })
+            .collect();
+        let res = patchmatch_mvs_with_workspace(
+            &half_cam,
+            &imgs[i],
+            &views[i * step].2,
+            &srcs,
+            &FullFrame,
+            PatchMatchConfig {
+                min_depth: 0.45,
+                max_depth: 0.85,
+                patch_radius: 3,
+                iterations: 3,
+                min_zncc: 0.5,
+                seed: 77 + i as u64,
+            },
+            &mut ws,
+        );
+        total_valid += res.depth.iter().filter(|d| d.is_finite()).count();
+        tsdf.integrate(&half_cam, &views[i * step].2, &res.depth, 320, 240);
+    }
+    let mesh = tsdf.extract_mesh(2.0);
+    println!(
+        "[tier2 Middlebury dinoRing 12-view MVS+TSDF] valid_depth_px={total_valid} blocks={} verts={} faces={}",
+        tsdf.allocated_blocks(),
+        mesh.vertices.len(),
+        mesh.faces.len()
+    );
+    assert!(total_valid > 10_000 && mesh.faces.len() > 2_000);
+}
+
+#[test]
+#[ignore = "requires middlebury_2003_cones and middlebury_2003_teddy in tier2 cache"]
+fn tier2_middlebury_2003_cones_and_teddy_stereo_sgm() {
+    for (label, folder) in [
+        ("Cones", "middlebury_2003_cones"),
+        ("Teddy", "middlebury_2003_teddy"),
+    ] {
+        let dir = tier2_dir().join(folder);
+        let l = decode_png_gray(&dir.join("im2.png"));
+        let r = decode_png_gray(&dir.join("im6.png"));
+        let gt = decode_png_gray(&dir.join("disp2.png"));
+        let t0 = Instant::now();
+        let pred = stereo_sgm(
+            &l,
+            &r,
+            SgmConfig {
+                min_disp: 0,
+                num_disp: 64,
+                lr_check_max_diff: Some(1.5),
+                ..SgmConfig::default()
+            },
+        );
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut errs = Vec::new();
+        let (mut bad1, mut bad2, mut gt_valid) = (0usize, 0usize, 0usize);
+        for (i, &g_u8) in gt.as_raw().iter().enumerate() {
+            if g_u8 == 0 {
+                continue;
+            }
+            gt_valid += 1;
+            let p = pred[i];
+            if !p.is_finite() {
+                continue;
+            }
+            let e = (p - f32::from(g_u8) * 0.25).abs();
+            errs.push(e);
+            if e > 1.0 {
+                bad1 += 1;
+            }
+            if e > 2.0 {
+                bad2 += 1;
+            }
+        }
+        let epe = errs.iter().sum::<f32>() / errs.len() as f32;
+        let cov = errs.len() as f64 / gt_valid as f64 * 100.0;
+        let bad1_pct = bad1 as f64 / errs.len() as f64 * 100.0;
+        let bad2_pct = bad2 as f64 / errs.len() as f64 * 100.0;
+        println!(
+            "[tier2 Middlebury 2003 {label} {}x{} d=64] cov={cov:.1}% EPE={epe:.3} px bad-1={bad1_pct:.2}% bad-2={bad2_pct:.2}% elapsed={dt_ms:.1} ms",
+            l.width(),
+            l.height()
+        );
+        assert!(cov > 80.0 && epe < 1.0 && bad2_pct < 8.0);
+    }
+}
+
+fn run_outdoor_exif_sfm_proof(
+    label: &str,
+    dir: &Path,
+    files: &[String],
+    pair_window: usize,
+    min_pts: usize,
+    max_rms: f64,
+) {
+    let db = SensorDatabase::new();
+    let mut grays = Vec::with_capacity(files.len());
+    let mut focal_px = 640.0;
+    for (i, name) in files.iter().enumerate() {
+        let bytes = fs::read(dir.join(name)).expect(label);
+        let photo = decode_real_camera_jpeg(name, &bytes, Some(640));
+        if i == 0 {
+            focal_px = photo.focal_estimate_px(&db);
+        }
+        grays.push(rgb_to_gray_rec709(&photo.rgb).unwrap());
+    }
+    let feats: Vec<_> = grays
+        .iter()
+        .map(|g| extract_sift(g, 2, 10.0, &FullFrame))
+        .collect();
+    let descs: Vec<Vec<[u8; 128]>> = feats
+        .iter()
+        .map(|fs| fs.iter().map(|f| f.descriptor).collect())
+        .collect();
+    let mut matches = Vec::new();
+    for i in 0..grays.len() {
+        let j_end = (i + pair_window).min(grays.len());
+        for j in (i + 1)..j_end {
+            let ms = match_descriptors::<[u8; 128], L1Sift128>(&descs[i], &descs[j], 2500, 0.8);
+            for m in ms {
+                matches.push((i, m.query_idx, j, m.train_idx, m.distance));
+            }
+        }
+    }
+    let sizes: Vec<usize> = feats.iter().map(Vec::len).collect();
+    let tracks: Vec<Vec<(usize, [f64; 2])>> = build_tracks(&sizes, &matches, 2)
+        .iter()
+        .map(|t| {
+            t.iter()
+                .map(|&(vi, ki)| (vi, [feats[vi][ki].keypoint.x, feats[vi][ki].keypoint.y]))
+                .collect()
+        })
+        .collect();
+    let cam = SimpleRadial::try_new(
+        focal_px,
+        f64::from(grays[0].width()) * 0.5,
+        f64::from(grays[0].height()) * 0.5,
+        0.0,
+    )
+    .unwrap();
+    let (_scene, rep) = run_incremental_sfm(
+        cam,
+        &tracks,
+        grays.len(),
+        &vec![None; grays.len()],
+        DenseCholesky,
+        IncrementalSfmConfig::default(),
+    )
+    .expect(label);
+    println!(
+        "[tier2 {label}] reg={}/{} pts={} rms={:.3} px f={:.2} k1={:.4}",
+        rep.registered_views,
+        grays.len(),
+        rep.num_points,
+        rep.final_rms_px,
+        rep.refined_camera.f,
+        rep.refined_camera.k1
+    );
+    assert_eq!(rep.registered_views, grays.len());
+    assert!(rep.num_points >= min_pts && rep.final_rms_px < max_rms);
+}
+
+#[test]
+#[ignore = "requires opensfm_lund and alicevision_monstree_mini6 in tier2 cache"]
+fn tier2_opensfm_lund_and_alicevision_monstree_marker_free_sfm() {
+    // 1. Mapillary OpenSfM Lund Cathedral (12 views)
+    let lund_files: Vec<String> = (1..=12).map(|i| format!("{i:02}.jpg")).collect();
+    run_outdoor_exif_sfm_proof(
+        "OpenSfM Lund",
+        &tier2_dir().join("opensfm_lund"),
+        &lund_files,
+        4,
+        800,
+        2.5,
+    );
+
+    // 2. AliceVision Monstree mini6 (6 outdoor iPhone 7 views)
+    let mon_files: Vec<String> = [
+        "IMG_1024.JPG",
+        "IMG_1026.JPG",
+        "IMG_1028.JPG",
+        "IMG_1030.JPG",
+        "IMG_1032.JPG",
+        "IMG_1040.JPG",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    run_outdoor_exif_sfm_proof(
+        "AliceVision Monstree",
+        &tier2_dir().join("alicevision_monstree_mini6"),
+        &mon_files,
+        mon_files.len(),
+        1000,
+        1.5,
+    );
+}
+
+#[test]
+#[ignore = "requires bal_trafalgar_21, bal_dubrovnik_16, bal_venice_52, bal_ladybug_138 in tier2 cache"]
+fn tier2_bal_multi_scene_large_scale_schur_ba() {
+    for (name, rel) in [
+        ("trafalgar-21", "bal_trafalgar_21/problem-21-11315-pre.txt"),
+        ("dubrovnik-16", "bal_dubrovnik_16/problem-16-22106-pre.txt"),
+        ("venice-52", "bal_venice_52/problem-52-64053-pre.txt"),
+        ("ladybug-138", "bal_ladybug_138/problem-138-19878-pre.txt"),
+    ] {
+        let raw = fs::read_to_string(tier2_dir().join(rel)).expect(name);
+        let mut prob = BalProblem::parse_str(&raw).expect(name);
+        let t0 = Instant::now();
+        let rep = prob.solve_with(DenseCholesky, 10).expect(name);
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[tier2 BAL {name}] cams={} pts={} obs={} rms: {:.4} -> {:.4} px (iters={}) elapsed={dt_ms:.1} ms",
+            prob.poses.len(),
+            prob.points.len(),
+            prob.observations.len(),
+            rep.initial_rms_px,
+            rep.final_rms_px,
+            rep.iterations
+        );
+        assert!(
+            rep.final_rms_px.is_finite() && rep.final_rms_px < rep.initial_rms_px * 0.5,
+            "BAL {name} failed to reduce RMS: {rep:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires middlebury_2005_art in tier2 cache"]
+fn tier2_middlebury_2005_art_stereo_sgm() {
+    let dir = tier2_dir().join("middlebury_2005_art").join("Art");
+    let l = decode_png_gray(&dir.join("view1.png"));
+    let r = decode_png_gray(&dir.join("view5.png"));
+    let gt = decode_png_gray(&dir.join("disp1.png"));
+    let t0 = Instant::now();
+    let pred = stereo_sgm(
+        &l,
+        &r,
+        SgmConfig {
+            min_disp: 0,
+            num_disp: 80,
+            lr_check_max_diff: Some(1.5),
+            ..SgmConfig::default()
+        },
+    );
+    let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut errs = Vec::new();
+    let (mut bad1, mut bad2, mut gt_valid) = (0usize, 0usize, 0usize);
+    for (i, &g_u8) in gt.as_raw().iter().enumerate() {
+        if g_u8 == 0 {
+            continue;
+        }
+        gt_valid += 1;
+        let p = pred[i];
+        if !p.is_finite() {
+            continue;
+        }
+        let e = (p - f32::from(g_u8) / 3.0).abs();
+        errs.push(e);
+        if e > 1.0 {
+            bad1 += 1;
+        }
+        if e > 2.0 {
+            bad2 += 1;
+        }
+    }
+    let epe = errs.iter().sum::<f32>() / errs.len() as f32;
+    let cov = errs.len() as f64 / gt_valid as f64 * 100.0;
+    let bad1_pct = bad1 as f64 / errs.len() as f64 * 100.0;
+    let bad2_pct = bad2 as f64 / errs.len() as f64 * 100.0;
+    println!(
+        "[tier2 Middlebury 2005 Art {}x{} d=80] cov={cov:.1}% EPE={epe:.3} px bad-1={bad1_pct:.2}% bad-2={bad2_pct:.2}% elapsed={dt_ms:.1} ms",
+        l.width(),
+        l.height()
+    );
+    assert!(cov > 70.0 && epe < 2.0 && bad2_pct < 12.0);
+}
+
+#[test]
+#[ignore = "requires bal_trafalgar_257, bal_ladybug_372, bal_ladybug_1723 in tier2 cache"]
+fn tier2_bal_block_sparse_csr_257_to_1723_cameras() {
+    for (name, rel, max_iters) in [
+        (
+            "trafalgar-257",
+            "bal_trafalgar_257/problem-257-65132-pre.txt",
+            8usize,
+        ),
+        (
+            "ladybug-372",
+            "bal_ladybug_372/problem-372-47423-pre.txt",
+            8usize,
+        ),
+        (
+            "ladybug-1723",
+            "bal_ladybug_1723/problem-1723-156502-pre.txt",
+            5usize,
+        ),
+    ] {
+        let raw = fs::read_to_string(tier2_dir().join(rel)).expect(name);
+        let mut prob = BalProblem::parse_str(&raw).expect(name);
+        let t0 = Instant::now();
+        let rep = prob
+            .solve_with(
+                IterativePcg {
+                    max_iterations: 300,
+                    rel_tol: 1e-6,
+                },
+                max_iters,
+            )
+            .expect(name);
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[tier2 BAL SparseCSR PCG {name}] cams={} pts={} obs={} rms: {:.4} -> {:.4} px (iters={}) elapsed={dt_ms:.1} ms",
+            prob.poses.len(),
+            prob.points.len(),
+            prob.observations.len(),
+            rep.initial_rms_px,
+            rep.final_rms_px,
+            rep.iterations
+        );
+        assert!(
+            rep.final_rms_px.is_finite() && rep.final_rms_px < rep.initial_rms_px * 0.4,
+            "BAL SparseCSR {name} failed to converge: {rep:?}"
+        );
+    }
 }

@@ -3,8 +3,8 @@
 use crate::ba::{BaObservation, BundleAdjuster, SchurSolver};
 use leto::{Point2, Vector2, Vector3};
 use theia_calib::{
-    Essential8PtSolver, find_homography_ransac, recover_pose_from_essential, resect,
-    triangulate_multiview, triangulate_two_view,
+    Essential5PtSolver, Essential8PtSolver, find_homography_ransac, recover_pose_from_essential,
+    resect, triangulate_multiview, triangulate_two_view,
 };
 use theia_core::{
     CameraModel, CameraPose, HuberLoss, Msac, RansacConfig, Result, TheiaError, run_ransac,
@@ -21,7 +21,60 @@ pub struct SparseScene {
     pub observations: Vec<BaObservation>,
 }
 
+struct SeedViewPair<'a> {
+    view_a: usize,
+    view_b: usize,
+    pts_a_px: &'a [Vector2<f64>],
+    pts_b_px: &'a [Vector2<f64>],
+    x1: &'a [Vector2<f64>],
+    x2: &'a [Vector2<f64>],
+}
+
+fn triangulate_essential_seed<C: CameraModel<f64>>(
+    cam: &C,
+    pair: &SeedViewPair<'_>,
+    res: &theia_core::RansacResult<leto::FixedMatrix<f64, 3, 3>>,
+) -> Option<(CameraPose, Vec<Vector3<f64>>, Vec<BaObservation>)> {
+    let in1: Vec<_> = res.inliers.iter().map(|&i| pair.x1[i]).collect();
+    let in2: Vec<_> = res.inliers.iter().map(|&i| pair.x2[i]).collect();
+    let (pose_b, _) = recover_pose_from_essential(&res.model, &in1, &in2)?;
+    let pose_a = CameraPose::identity();
+    let mut points = Vec::new();
+    let mut observations = Vec::new();
+    for &idx in &res.inliers {
+        if let Some(pw) = triangulate_two_view(&pose_a, pair.x1[idx], &pose_b, pair.x2[idx])
+            && pw.iter().all(|v| v.is_finite())
+        {
+            let pa = pose_a.transform_point(pw);
+            let pb = pose_b.transform_point(pw);
+            if pa.z > 1e-3
+                && pb.z > 1e-3
+                && let (Some(ua), Some(ub)) = (cam.project(pa), cam.project(pb))
+                && (ua.x - pair.pts_a_px[idx].x).hypot(ua.y - pair.pts_a_px[idx].y) <= 4.0
+                && (ub.x - pair.pts_b_px[idx].x).hypot(ub.y - pair.pts_b_px[idx].y) <= 4.0
+            {
+                let pi = points.len();
+                points.push(pw);
+                observations.push(BaObservation {
+                    camera_idx: pair.view_a,
+                    point_idx: pi,
+                    uv: pair.pts_a_px[idx],
+                });
+                observations.push(BaObservation {
+                    camera_idx: pair.view_b,
+                    point_idx: pi,
+                    uv: pair.pts_b_px[idx],
+                });
+            }
+        }
+    }
+    (!points.is_empty()).then_some((pose_b, points, observations))
+}
+
 /// Initialize a two-view `SfM` seed from matched pixel coordinates via Essential RANSAC.
+///
+/// Uses Nistér 5-point MSAC (robust on planar architectural facades) with 8-point fallback,
+/// selecting whichever hypothesis maximizes cheirality-consistent triangulated inliers.
 ///
 /// # Errors
 /// Returns [`TheiaError::Numerical`] if Essential estimation or cheirality fails.
@@ -55,43 +108,55 @@ pub fn initialize_two_view<C: CameraModel<f64>>(
     let x2 = to_norm(pts_b_px).ok_or(TheiaError::Numerical("unproject view B failed"))?;
     let (fx, fy) = cam.focal_lengths();
     let thr_norm = 2.0 / (0.5 * (fx + fy));
-    let res = run_ransac::<_, Msac>(
-        &Essential8PtSolver { x1: &x1, x2: &x2 },
+    let pair = SeedViewPair {
+        view_a,
+        view_b,
+        pts_a_px,
+        pts_b_px,
+        x1: &x1,
+        x2: &x2,
+    };
+
+    let cand5 = run_ransac::<_, Msac>(
+        &Essential5PtSolver { x1: &x1, x2: &x2 },
         RansacConfig {
             threshold: thr_norm,
+            max_iterations: 128,
             seed,
             ..RansacConfig::default()
         },
-    )?;
-    let in1: Vec<_> = res.inliers.iter().map(|&i| x1[i]).collect();
-    let in2: Vec<_> = res.inliers.iter().map(|&i| x2[i]).collect();
-    let (pose_b, _) = recover_pose_from_essential(&res.model, &in1, &in2)
-        .ok_or(TheiaError::Numerical("Essential pose recovery failed"))?;
-    let pose_a = CameraPose::identity();
-    let mut poses = vec![None; n_views];
-    poses[view_a] = Some(pose_a);
-    poses[view_b] = Some(pose_b);
-    let mut points = Vec::new();
-    let mut observations = Vec::new();
-    for idx in res.inliers {
-        if let Some(pw) = triangulate_two_view(&pose_a, x1[idx], &pose_b, x2[idx])
-            && pose_a.transform_point(pw).z > 0.0
-            && pose_b.transform_point(pw).z > 0.0
-        {
-            let pi = points.len();
-            points.push(pw);
-            observations.push(BaObservation {
-                camera_idx: view_a,
-                point_idx: pi,
-                uv: pts_a_px[idx],
-            });
-            observations.push(BaObservation {
-                camera_idx: view_b,
-                point_idx: pi,
-                uv: pts_b_px[idx],
-            });
+    )
+    .ok()
+    .and_then(|res| triangulate_essential_seed(cam, &pair, &res));
+
+    // Only pay for the 8-point fallback when 5-point fails or finds too few cheirality inliers.
+    let best_cand = if cand5.as_ref().is_some_and(|c| c.1.len() >= 24) {
+        cand5
+    } else {
+        let cand8 = run_ransac::<_, Msac>(
+            &Essential8PtSolver { x1: &x1, x2: &x2 },
+            RansacConfig {
+                threshold: thr_norm,
+                seed: seed ^ 0x8E55_E71A,
+                ..RansacConfig::default()
+            },
+        )
+        .ok()
+        .and_then(|res| triangulate_essential_seed(cam, &pair, &res));
+        match (cand5, cand8) {
+            (Some(c5), Some(c8)) => Some(if c5.1.len() >= c8.1.len() { c5 } else { c8 }),
+            (Some(c5), None) => Some(c5),
+            (None, Some(c8)) => Some(c8),
+            (None, None) => None,
         }
-    }
+    };
+
+    let (pose_b, points, observations) =
+        best_cand.ok_or(TheiaError::Numerical("Essential pose recovery failed"))?;
+
+    let mut poses = vec![None; n_views];
+    poses[view_a] = Some(CameraPose::identity());
+    poses[view_b] = Some(pose_b);
     Ok(SparseScene {
         poses,
         points,
@@ -239,17 +304,74 @@ pub struct IncrementalSfmReport<C> {
     pub refined_camera: C,
 }
 
-fn triangulate_all_tracks<C: CameraModel<f64>>(
+fn has_min_parallax(
+    poses: &[CameraPose],
+    pw: Vector3<f64>,
+    min_cos: f64,
+    dirs: &mut Vec<Vector3<f64>>,
+) -> bool {
+    dirs.clear();
+    for p in poses {
+        let v = pw - p.center();
+        let len = v.norm();
+        if !len.is_finite() || len < 1e-9 {
+            return false;
+        }
+        dirs.push(v * (1.0 / len));
+    }
+    let n = dirs.len();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let d = dirs[i].dot(dirs[j]);
+            if d.is_finite() && d <= min_cos {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Triangulate uninitialized tracks (and robustly prune outlier observations in multi-view tracks)
+/// while preserving already-refined valid 3-D points.
+fn triangulate_and_update_tracks<C: CameraModel<f64>>(
     cam: &C,
     tracks: &[Vec<(usize, [f64; 2])>],
     poses: &[Option<CameraPose>],
+    points: &mut [Option<Vector3<f64>>],
     max_reproj_px: f64,
-) -> Vec<Option<Vector3<f64>>> {
-    let mut points = vec![None; tracks.len()];
+    min_parallax_deg: f64,
+) {
+    let min_cos = min_parallax_deg.to_radians().cos();
+    let mut c_poses = Vec::with_capacity(16);
+    let mut n_rays = Vec::with_capacity(16);
+    let mut uvs = Vec::with_capacity(16);
+    let mut dirs = Vec::with_capacity(16);
+
     for (ti, track) in tracks.iter().enumerate() {
-        let mut c_poses = Vec::new();
-        let mut n_rays = Vec::new();
-        let mut uvs = Vec::new();
+        // Keep existing BA-refined point if it still projects cleanly in >= 2 registered views.
+        if let Some(existing) = points[ti] {
+            c_poses.clear();
+            for &(vi, uv) in track {
+                if let Some(p) = poses.get(vi).copied().flatten() {
+                    let pc = p.transform_point(existing);
+                    if pc.z > 1e-3
+                        && cam
+                            .project(pc)
+                            .is_some_and(|q| (q.x - uv[0]).hypot(q.y - uv[1]) <= max_reproj_px)
+                    {
+                        c_poses.push(p);
+                    }
+                }
+            }
+            if c_poses.len() >= 2 && has_min_parallax(&c_poses, existing, min_cos, &mut dirs) {
+                continue;
+            }
+            points[ti] = None;
+        }
+
+        c_poses.clear();
+        n_rays.clear();
+        uvs.clear();
         for &(vi, uv) in track {
             if let Some(p) = poses.get(vi).copied().flatten()
                 && let Some(r) = cam.unproject(Point2::new(uv[0], uv[1]))
@@ -263,54 +385,91 @@ fn triangulate_all_tracks<C: CameraModel<f64>>(
         if c_poses.len() < 2 {
             continue;
         }
-        if let Some(pw) = triangulate_multiview(&c_poses, &n_rays)
-            && pw.iter().all(|v| v.is_finite())
-        {
-            let ok = c_poses.iter().zip(&uvs).all(|(p, uv)| {
-                let pc = p.transform_point(pw);
-                pc.z > 1e-3
+        // Try full-track triangulation; if a single bad view spoils a >=3-view track, drop the
+        // worst outlier observation and re-triangulate the inlier subset.
+        let mut active: Vec<usize> = (0..c_poses.len()).collect();
+        for _attempt in 0..2 {
+            let sub_p: Vec<CameraPose> = active.iter().map(|&k| c_poses[k]).collect();
+            let sub_r: Vec<Vector2<f64>> = active.iter().map(|&k| n_rays[k]).collect();
+            let Some(pw) = triangulate_multiview(&sub_p, &sub_r) else {
+                break;
+            };
+            if !pw.iter().all(|v| v.is_finite()) {
+                break;
+            }
+            let mut inliers = Vec::with_capacity(active.len());
+            let mut inlier_poses = Vec::with_capacity(active.len());
+            for &k in &active {
+                let pc = c_poses[k].transform_point(pw);
+                if pc.z > 1e-3
                     && cam
                         .project(pc)
-                        .is_some_and(|q| (q.x - uv[0]).hypot(q.y - uv[1]) <= max_reproj_px)
-            });
-            if ok {
+                        .is_some_and(|q| (q.x - uvs[k][0]).hypot(q.y - uvs[k][1]) <= max_reproj_px)
+                {
+                    inliers.push(k);
+                    inlier_poses.push(c_poses[k]);
+                }
+            }
+            if inliers.len() == active.len()
+                && has_min_parallax(&inlier_poses, pw, min_cos, &mut dirs)
+            {
                 points[ti] = Some(pw);
+                break;
+            }
+            if inliers.len() >= 2 && inliers.len() < active.len() {
+                active = inliers;
+            } else {
+                break;
             }
         }
     }
-    points
 }
 
-fn pack_sparse_scene(
+fn pack_sparse_scene_filtered<C: CameraModel<f64>>(
+    cam: &C,
     poses: &[Option<CameraPose>],
     points: &[Option<Vector3<f64>>],
     tracks: &[Vec<(usize, [f64; 2])>],
-) -> SparseScene {
+    max_reproj_px: f64,
+) -> (SparseScene, Vec<usize>) {
     let mut dense_pts = Vec::new();
+    let mut track_map = Vec::new();
     let mut obs = Vec::new();
+    let mut t_obs = Vec::with_capacity(16);
     for (ti, track) in tracks.iter().enumerate() {
         let Some(pt) = points[ti] else { continue };
         let pidx = dense_pts.len();
-        let mut t_obs = Vec::new();
+        t_obs.clear();
         for &(vi, uv) in track {
-            if poses.get(vi).copied().flatten().is_some() {
-                t_obs.push(BaObservation {
-                    camera_idx: vi,
-                    point_idx: pidx,
-                    uv: Vector2::new(uv[0], uv[1]),
-                });
+            if let Some(p) = poses.get(vi).copied().flatten() {
+                let pc = p.transform_point(pt);
+                if pc.z > 1e-3
+                    && cam
+                        .project(pc)
+                        .is_some_and(|q| (q.x - uv[0]).hypot(q.y - uv[1]) <= max_reproj_px)
+                {
+                    t_obs.push(BaObservation {
+                        camera_idx: vi,
+                        point_idx: pidx,
+                        uv: Vector2::new(uv[0], uv[1]),
+                    });
+                }
             }
         }
         if t_obs.len() >= 2 {
             dense_pts.push(pt);
-            obs.extend(t_obs);
+            track_map.push(ti);
+            obs.extend_from_slice(&t_obs);
         }
     }
-    SparseScene {
-        poses: poses.to_vec(),
-        points: dense_pts,
-        observations: obs,
-    }
+    (
+        SparseScene {
+            poses: poses.to_vec(),
+            points: dense_pts,
+            observations: obs,
+        },
+        track_map,
+    )
 }
 
 fn run_scene_ba<C: CameraModel<f64>, S: SchurSolver + Copy>(
@@ -340,7 +499,11 @@ fn run_scene_ba<C: CameraModel<f64>, S: SchurSolver + Copy>(
         .iter()
         .filter_map(|o| {
             let ci = *remap.get(o.camera_idx)?;
-            (ci != usize::MAX && o.point_idx < scene.points.len()).then_some(BaObservation {
+            if ci == usize::MAX || o.point_idx >= scene.points.len() {
+                return None;
+            }
+            let pc = dense_poses[ci].transform_point(scene.points[o.point_idx]);
+            (pc.z > 1e-3 && cam.project(pc).is_some()).then_some(BaObservation {
                 camera_idx: ci,
                 point_idx: o.point_idx,
                 uv: o.uv,
@@ -359,18 +522,14 @@ fn run_scene_ba<C: CameraModel<f64>, S: SchurSolver + Copy>(
     );
     let rep = if cfg.optimize_intrinsics {
         let mut mask = [true; 9];
-        // Pin principal point (indices 1,2 for 4-param models; 2,3 for 8/9-param models) if requested.
+        // Pin exact principal point `(cx, cy)` indices defined by the camera model SSOT.
         if !cfg.optimize_principal_point {
-            match C::NUM_PARAMS {
-                4 => {
-                    mask[1] = false;
-                    mask[2] = false;
-                }
-                8 | 9 => {
-                    mask[2] = false;
-                    mask[3] = false;
-                }
-                _ => {}
+            let [cx_idx, cy_idx] = C::PRINCIPAL_POINT_INDICES;
+            if cx_idx < C::NUM_PARAMS {
+                mask[cx_idx] = false;
+            }
+            if cy_idx < C::NUM_PARAMS {
+                mask[cy_idx] = false;
             }
         }
         ba.optimize_shared_intrinsics_masked(
@@ -398,8 +557,8 @@ fn run_scene_ba<C: CameraModel<f64>, S: SchurSolver + Copy>(
     Some(rep.final_rms_px)
 }
 
-type SeedPair = (usize, usize, Vec<Vector2<f64>>, Vec<Vector2<f64>>);
-type ScoredSeedPair = (f64, usize, usize, Vec<Vector2<f64>>, Vec<Vector2<f64>>);
+type SeedSelection = (usize, usize, SparseScene);
+type ScoredSeedPair = (f64, usize, usize, SparseScene);
 type ResectCandidate = (usize, Vec<Vector3<f64>>, Vec<Vector2<f64>>);
 
 fn select_initial_pair<C: CameraModel<f64>>(
@@ -407,8 +566,9 @@ fn select_initial_pair<C: CameraModel<f64>>(
     tracks: &[Vec<(usize, [f64; 2])>],
     num_views: usize,
     cfg: &IncrementalSfmConfig,
-) -> Option<SeedPair> {
-    // Score candidate pairs by shared track count, then prefer non-planar pairs with good parallax.
+) -> Option<SeedSelection> {
+    // Score candidate pairs by shared track count AND baseline spread, then prefer non-planar
+    // pairs with good triangulation parallax.
     let mut pair_pts =
         std::collections::BTreeMap::<(usize, usize), (Vec<Vector2<f64>>, Vec<Vector2<f64>>)>::new();
     for track in tracks {
@@ -429,20 +589,44 @@ fn select_initial_pair<C: CameraModel<f64>>(
             }
         }
     }
-    let mut candidates: Vec<_> = pair_pts
+    let min_req = cfg.min_init_inliers.max(8);
+    let mut all_valid: Vec<_> = pair_pts
         .into_iter()
-        .filter(|(_, (a, _))| a.len() >= cfg.min_init_inliers.max(8))
+        .filter(|(_, (a, _))| a.len() >= min_req)
         .collect();
-    candidates.sort_by_key(|(_, (a, _))| std::cmp::Reverse(a.len()));
-    candidates.truncate(16);
+    if all_valid.is_empty() {
+        return None;
+    }
+    // Evaluate top-12 by overlap PLUS up to 10 wider-baseline pairs (by view gap * sqrt(overlap))
+    // so sequential low-baseline image walks still find a well-conditioned seed pair.
+    all_valid.sort_by_key(|(_, (a, _))| std::cmp::Reverse(a.len()));
+    let mut candidates = Vec::with_capacity(22);
+    let mut chosen = std::collections::BTreeSet::new();
+    for item in all_valid.iter().take(12) {
+        chosen.insert(item.0);
+        candidates.push(item.clone());
+    }
+    let mut wide: Vec<_> = all_valid
+        .into_iter()
+        .filter(|(k, _)| !chosen.contains(k))
+        .collect();
+    wide.sort_by(|((a1, b1), (p1, _)), ((a2, b2), (p2, _))| {
+        let s1 = ((b1 - a1) as f64) * (p1.len() as f64).sqrt();
+        let s2 = ((b2 - a2) as f64) * (p2.len() as f64).sqrt();
+        s2.total_cmp(&s1)
+    });
+    candidates.extend(wide.into_iter().take(10));
 
     let mut best: Option<ScoredSeedPair> = None;
     for ((va, vb), (pa, pb)) in candidates {
-        let h_inliers =
-            find_homography_ransac(&pa, &pb, cfg.reproj_threshold_px, cfg.seed ^ (va as u64))
-                .map_or(0, |(_, inl)| inl.len());
+        let h_inliers = find_homography_ransac(
+            &pa,
+            &pb,
+            cfg.reproj_threshold_px,
+            cfg.seed ^ ((va as u64) << 16) ^ (vb as u64),
+        )
+        .map_or(0, |(_, inl)| inl.len());
         let h_ratio = h_inliers as f64 / pa.len().max(1) as f64;
-        // Try Essential pose recovery to measure actual median triangulation angle.
         let Ok(seed_scene) = initialize_two_view(cam, num_views, va, vb, &pa, &pb, cfg.seed) else {
             continue;
         };
@@ -467,10 +651,10 @@ fn select_initial_pair<C: CameraModel<f64>>(
         let score =
             (seed_scene.points.len() as f64) * (1.2 - h_ratio.min(0.95)) * med_deg.min(30.0);
         if best.as_ref().is_none_or(|b| score > b.0) {
-            best = Some((score, va, vb, pa, pb));
+            best = Some((score, va, vb, seed_scene));
         }
     }
-    best.map(|(_, va, vb, pa, pb)| (va, vb, pa, pb))
+    best.map(|(_, va, vb, scene)| (va, vb, scene))
 }
 
 /// Run a unified incremental `SfM` pipeline supporting both marker-free self-calibrating
@@ -509,22 +693,36 @@ pub fn run_incremental_sfm<C: CameraModel<f64>, S: SchurSolver + Copy>(
         }
         initial_pair = None;
     } else {
-        let (va, vb, pa, pb) = select_initial_pair(&cam, tracks, num_views, &cfg).ok_or(
+        let (va, vb, seed_scene) = select_initial_pair(&cam, tracks, num_views, &cfg).ok_or(
             TheiaError::Numerical("failed to find valid non-degenerate seed pair"),
         )?;
-        let seed_scene = initialize_two_view(&cam, num_views, va, vb, &pa, &pb, cfg.seed)?;
         poses[va] = seed_scene.poses[va];
         poses[vb] = seed_scene.poses[vb];
         fixed_views[va] = true;
         initial_pair = Some((va, vb));
     }
 
-    let mut points = triangulate_all_tracks(&cam, tracks, &poses, cfg.reproj_threshold_px * 1.5);
+    // Precompute O(N_obs) inverted view -> (track_idx, uv) index for fast next-view selection.
+    let mut view_tracks: Vec<Vec<(usize, [f64; 2])>> = vec![Vec::new(); num_views];
+    for (ti, track) in tracks.iter().enumerate() {
+        for &(vi, uv) in track {
+            if vi < num_views {
+                view_tracks[vi].push((ti, uv));
+            }
+        }
+    }
+
+    let tri_reproj = cfg.reproj_threshold_px * 1.5;
+    let tri_min_angle = (cfg.min_parallax_deg * 0.4).clamp(0.5, 1.5);
+    let mut points = vec![None; tracks.len()];
+    triangulate_and_update_tracks(&cam, tracks, &poses, &mut points, tri_reproj, tri_min_angle);
     let mut failed = vec![false; num_views];
     let mut since_ba = 0usize;
     let mut last_rms = 0.0_f64;
 
-    for _round in 0..num_views {
+    // Allow retries of previously failed views after neighboring views register and triangulate
+    // new 3-D points; bound total iterations to `num_views * 2` to prevent infinite loops.
+    for _round in 0..(num_views * 2) {
         let mut best: Option<ResectCandidate> = None;
         for (vi, slot) in poses.iter().enumerate() {
             if slot.is_some() || failed[vi] {
@@ -532,10 +730,8 @@ pub fn run_incremental_sfm<C: CameraModel<f64>, S: SchurSolver + Copy>(
             }
             let mut w_pts = Vec::new();
             let mut i_pts = Vec::new();
-            for (ti, track) in tracks.iter().enumerate() {
-                if let Some(pw) = points[ti]
-                    && let Some(&(_, uv)) = track.iter().find(|&&(v, _)| v == vi)
-                {
+            for &(ti, uv) in &view_tracks[vi] {
+                if let Some(pw) = points[ti] {
                     w_pts.push(pw);
                     i_pts.push(Vector2::new(uv[0], uv[1]));
                 }
@@ -558,15 +754,34 @@ pub fn run_incremental_sfm<C: CameraModel<f64>, S: SchurSolver + Copy>(
         ) && inliers.len() >= cfg.min_resect_inliers
         {
             poses[vi] = Some(pose);
-            points = triangulate_all_tracks(&cam, tracks, &poses, cfg.reproj_threshold_px * 1.5);
+            // A newly registered view unlocks fresh 3-D structure; allow retrying earlier failures.
+            failed.fill(false);
+            triangulate_and_update_tracks(
+                &cam,
+                tracks,
+                &poses,
+                &mut points,
+                tri_reproj,
+                tri_min_angle,
+            );
             since_ba += 1;
             if cfg.ba_interval > 0 && since_ba >= cfg.ba_interval {
-                let mut scene = pack_sparse_scene(&poses, &points, tracks);
+                let (mut scene, tmap) =
+                    pack_sparse_scene_filtered(&cam, &poses, &points, tracks, tri_reproj);
                 if let Some(rms) = run_scene_ba(&mut cam, &mut scene, &fixed_views, solver, &cfg) {
                     poses = scene.poses;
                     last_rms = rms;
-                    points =
-                        triangulate_all_tracks(&cam, tracks, &poses, cfg.reproj_threshold_px * 1.5);
+                    for (pi, &ti) in tmap.iter().enumerate() {
+                        points[ti] = Some(scene.points[pi]);
+                    }
+                    triangulate_and_update_tracks(
+                        &cam,
+                        tracks,
+                        &poses,
+                        &mut points,
+                        tri_reproj,
+                        tri_min_angle,
+                    );
                 }
                 since_ba = 0;
             }
@@ -576,11 +791,16 @@ pub fn run_incremental_sfm<C: CameraModel<f64>, S: SchurSolver + Copy>(
     }
 
     // Final global bundle adjustment + outlier re-triangulation pass.
-    let mut final_scene = pack_sparse_scene(&poses, &points, tracks);
+    let (mut final_scene, tmap) =
+        pack_sparse_scene_filtered(&cam, &poses, &points, tracks, tri_reproj);
     if let Some(rms) = run_scene_ba(&mut cam, &mut final_scene, &fixed_views, solver, &cfg) {
         poses = final_scene.poses;
-        points = triangulate_all_tracks(&cam, tracks, &poses, cfg.reproj_threshold_px * 1.5);
-        final_scene = pack_sparse_scene(&poses, &points, tracks);
+        for (pi, &ti) in tmap.iter().enumerate() {
+            points[ti] = Some(final_scene.points[pi]);
+        }
+        triangulate_and_update_tracks(&cam, tracks, &poses, &mut points, tri_reproj, tri_min_angle);
+        let (repacked, _) = pack_sparse_scene_filtered(&cam, &poses, &points, tracks, tri_reproj);
+        final_scene = repacked;
         last_rms =
             run_scene_ba(&mut cam, &mut final_scene, &fixed_views, solver, &cfg).unwrap_or(rms);
     }
@@ -714,5 +934,98 @@ mod tests {
             rep.refined_camera.f
         );
         assert_eq!(scene.poses.len(), n_views);
+    }
+
+    #[test]
+    fn pinhole_intrinsic_ba_pins_principal_point_not_fy() {
+        let gt_cam = Pinhole::try_new(920.0, 960.0, 320.0, 240.0).unwrap();
+        let poses = [
+            CameraPose::identity(),
+            CameraPose::new(
+                so3_exp(Vector3::new(0.05, -0.22, 0.01)),
+                Vector3::new(1.0, -0.1, 0.15),
+            ),
+            CameraPose::new(
+                so3_exp(Vector3::new(-0.04, 0.20, -0.02)),
+                Vector3::new(-0.9, 0.12, 0.18),
+            ),
+            CameraPose::new(
+                so3_exp(Vector3::new(0.16, 0.04, 0.02)),
+                Vector3::new(0.1, -0.75, 0.25),
+            ),
+        ];
+        let mut tracks = Vec::new();
+        for ix in -2_i32..=2 {
+            for iy in -2_i32..=2 {
+                let z = 4.0 + 0.5 * f64::from((ix * 3 + iy * 5).rem_euclid(5));
+                let pw = Vector3::new(f64::from(ix) * 0.5, f64::from(iy) * 0.45, z);
+                let obs: Vec<_> = poses
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(vi, p)| {
+                        let uv = gt_cam.project(p.transform_point(pw))?;
+                        Some((vi, [uv.x, uv.y]))
+                    })
+                    .collect();
+                if obs.len() >= 3 {
+                    tracks.push(obs);
+                }
+            }
+        }
+        let init_cam = Pinhole::try_new(900.0, 935.0, 320.0, 240.0).unwrap();
+        let anchors: Vec<Option<CameraPose>> = poses.iter().copied().map(Some).collect();
+        let cfg = IncrementalSfmConfig {
+            reproj_threshold_px: 8.0,
+            optimize_intrinsics: true,
+            optimize_principal_point: false,
+            max_ba_iters: 30,
+            ..IncrementalSfmConfig::default()
+        };
+        let (_scene, rep) =
+            run_incremental_sfm(init_cam, &tracks, poses.len(), &anchors, DenseCholesky, cfg)
+                .unwrap();
+        assert!(rep.num_points >= 15, "num_points={}", rep.num_points);
+        assert!(
+            (rep.refined_camera.cx - 320.0).abs() < 1e-12,
+            "cx must remain pinned: {}",
+            rep.refined_camera.cx
+        );
+        assert!(
+            (rep.refined_camera.cy - 240.0).abs() < 1e-12,
+            "cy must remain pinned: {}",
+            rep.refined_camera.cy
+        );
+        assert!(
+            (rep.refined_camera.fx - 920.0).abs() < 2.0
+                && (rep.refined_camera.fy - 960.0).abs() < 2.0,
+            "expected (fx, fy) ~ (920, 960), got ({}, {})",
+            rep.refined_camera.fx,
+            rep.refined_camera.fy
+        );
+    }
+
+    #[test]
+    fn long_track_parallax_beyond_16_views_is_not_truncated() {
+        // 20 cameras where views 0..16 sit within 0.01 m (< 0.1° parallax on z=10),
+        // while views 16..20 move 2.5 m laterally (> 12° parallax).
+        let pw = Vector3::new(0.0, 0.0, 10.0);
+        let mut poses = Vec::with_capacity(20);
+        for i in 0..16 {
+            poses.push(CameraPose::new(
+                CameraPose::identity().r,
+                Vector3::new(-0.0005 * f64::from(i), 0.0, 0.0),
+            ));
+        }
+        for i in 0..4 {
+            poses.push(CameraPose::new(
+                CameraPose::identity().r,
+                Vector3::new(-2.5 - 0.1 * f64::from(i), 0.0, 0.0),
+            ));
+        }
+        let mut dirs = Vec::new();
+        assert!(
+            has_min_parallax(&poses, pw, 5.0_f64.to_radians().cos(), &mut dirs),
+            "parallax provided by views 16..20 must not be truncated at 16"
+        );
     }
 }
