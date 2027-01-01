@@ -406,7 +406,7 @@
           "extract": "zip"
         }
       ],
-      "notes": "Third-resolution Bowling1 stereo pair with 1/3-pixel ground-truth disparity disp1.png (specular dark bowling ball, matte wood, dark cloth)."
+      "notes": "Third-resolution 417x370 Bowling1 stereo pair with 1/3-pixel ground-truth disparity disp1.png (bright olive-green bowling ball, light wood pins, white cloth; Y<64 is 0.1%, Y<=30 is 0 — bright-scene identity-gating validation)."
     }
   ]
 }
