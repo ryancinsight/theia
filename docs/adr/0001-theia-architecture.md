@@ -3,7 +3,8 @@
 - Status: Accepted
 - Date: 2026-12-28
 - Class: `[arch]`
-- Relates to: Atlas ADR 0037 §3, ADR 0056, ADR 0079 (`daedalus`), ADR 0080 (Atlas registration charter), Decision 9
+- Relates to: Atlas ADR 0037 §3, ADR 0056, Decision 9
+- Atlas registration remains proposed in ADR 0080 ([Atlas #1024](https://github.com/ryancinsight/atlas/issues/1024)). The separate Daedalus proposal is [Atlas PR #997](https://github.com/ryancinsight/atlas/pull/997). Acceptance here applies only to Theia.
 
 ## Context
 
