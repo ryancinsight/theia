@@ -1,0 +1,39 @@
+//! Dense stereo (`SGM`, ZNCC plane sweep, slanted-plane `PatchMatch` MVS), support-gated TSDF
+//! fusion (`gaia`), and `iris` colormapping.
+
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::indexing_slicing
+)]
+
+pub mod depth_filter;
+#[cfg(feature = "gpu")]
+pub mod gpu;
+pub mod patchmatch;
+pub mod sgm;
+pub mod sparse_tsdf;
+pub mod texturing;
+pub mod tsdf;
+pub mod zncc;
+
+pub use depth_filter::{DepthFilterConfig, DepthView, filter_depth_maps};
+#[cfg(feature = "gpu")]
+pub use gpu::{GpuCameraParams, GpuMvsContext, GpuProjectableCamera, patchmatch_mvs_gpu_or_cpu};
+pub use patchmatch::{
+    PatchMatchConfig, PatchMatchResult, PatchMatchWorkspace, SourceView, patchmatch_mvs,
+    patchmatch_mvs_with_workspace, patchmatch_stereo,
+};
+pub use sgm::{SgmConfig, SgmWorkspace, stereo_sgm, stereo_sgm_with_workspace};
+pub use sparse_tsdf::{
+    ColorView, SparseTsdfConfig, SparseTsdfVolume, clean_mesh_gaia, color_mesh_vertices_occluded,
+};
+pub use texturing::{
+    MultiBandBlend, TextureBakeConfig, TextureBlendKernel, TexturedMeshAssets, TexturedMeshPaths,
+    UvAtlasConfig, UvAtlasLayout, WeightedAverageBlend, bake_texture_atlas,
+    bake_texture_atlas_with, encode_textured_obj_assets, parameterize_mesh_uv, write_textured_obj,
+};
+pub use tsdf::{TsdfVolume, export_mesh_ply};
+pub use zncc::{RoiConfig, colorize_depth_iris, depth_sweep_zncc, zncc_patch};

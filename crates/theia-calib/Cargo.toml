@@ -1,0 +1,21 @@
+[package]
+name = "theia-calib"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Kabsch/Umeyama, epipolar geometry (E/F/H + RANSAC), Grunert P3P, planar homography PnP, Huber-LM PnP, triangulation/rays, Zhang + Brown-Conrady calibration, and stereo rectification for theia"
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+theia-core = { path = "../theia-core" }
+leto.workspace = true
+leto-ops.workspace = true
+aequitas.workspace = true
+
+[lints]
+workspace = true

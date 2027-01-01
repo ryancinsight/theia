@@ -1,6 +1,77 @@
 [workspace]
+members = [
+    "crates/theia-camera",
+    "crates/theia-core",
+    "crates/theia-imgproc",
+    "crates/theia-features",
+    "crates/theia-calib",
+    "crates/theia-markers",
+    "crates/theia-sfm",
+    "crates/theia-mvs",
+    "crates/theia-localize",
+    "crates/theia-vision",
+]
 resolver = "3"
-members = ["crates/theia-camera", "crates/theia-features"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+authors = ["Ryan Clanton <ryanclanton@outlook.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ryancinsight/theia"
+homepage = "https://github.com/ryancinsight/theia"
+readme = "README.md"
+keywords = ["photogrammetry", "computer-vision", "sfm", "mvs", "calibration"]
+categories = ["science", "computer-vision"]
+
+[workspace.dependencies]
+# Atlas SSOT providers (single cohort; zero nalgebra/rand/rayon/image/opencv)
+eunomia = { version = "0.14.1", default-features = false, features = ["std"] }
+aequitas = { version = "0.14.4", default-features = false, features = ["std"] }
+tyche-core = { version = "0.8.2", default-features = false, features = ["aequitas", "std"] }
+horae-time = { version = "0.10.2", default-features = false }
+leto = { version = "0.58.0", default-features = false, features = ["std", "serde"] }
+leto-ops = { version = "0.63.0", default-features = false, features = ["std"] }
+athena-core = { version = "0.9.0", default-features = false }
+athena-leto = { version = "0.10.2", default-features = false }
+consus-raster = { version = "0.8.1" }
+gaia = { package = "gaia-mesh", version = "0.17.1" }
+iris = { package = "iris-viz", version = "0.4.2", default-features = false, features = ["std"] }
+moirai = { package = "moirai-runtime", version = "0.12.1", default-features = false, features = ["parallel"] }
+# Optional Atlas GPU compute & learned-feature providers (enabled only via Cargo features)
+hephaestus-wgpu = { version = "0.51.16", default-features = false, features = ["parallel"] }
+coeus-core = "0.17.0"
+coeus-tensor = "0.45.0"
+coeus-nn = { version = "0.46.0", features = ["onnx"] }
+
+# Minimal infrastructure crates
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Dev / benchmark crates
+criterion = { version = "0.5", features = ["html_reports"] }
 
 [workspace.lints.rust]
+missing_docs = "deny"
 unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+many_single_char_names = "allow"
+similar_names = "allow"
+unwrap_used = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+dbg_macro = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+debug = false
+strip = "symbols"

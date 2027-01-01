@@ -1,0 +1,31 @@
+[package]
+name = "theia-mvs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dense stereo (8-path Census SGM with L-R check, moirai-parallel ZNCC plane-sweep), welded outward-oriented TSDF fusion onto gaia::IndexedMesh, and iris depth colormapping for theia"
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = []
+gpu = ["dep:hephaestus-wgpu", "dep:eunomia"]
+gpu-dx12 = ["gpu", "hephaestus-wgpu/dx12"]
+shader-validation = ["gpu", "hephaestus-wgpu/shader-validation"]
+
+[dependencies]
+theia-core = { path = "../theia-core" }
+consus-raster.workspace = true
+eunomia = { workspace = true, features = ["derive"], optional = true }
+gaia.workspace = true
+hephaestus-wgpu = { workspace = true, optional = true }
+iris.workspace = true
+leto.workspace = true
+moirai.workspace = true
+
+[lints]
+workspace = true

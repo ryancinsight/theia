@@ -1,0 +1,9 @@
+[book]
+title = "theia — Atlas Photogrammetry & Computer Vision"
+authors = ["Ryan Clanton"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "../book"
+create-missing = false

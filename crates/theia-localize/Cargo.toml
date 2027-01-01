@@ -1,0 +1,24 @@
+[package]
+name = "theia-localize"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "SupportPlane (Jacobi eigen), surface k-d tree & coherent patches, point-to-point/plane ICP, CAD/dot device localization, and multi-view person 3-D localization for theia"
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+theia-core = { path = "../theia-core" }
+theia-calib = { path = "../theia-calib" }
+eunomia.workspace = true
+gaia.workspace = true
+leto.workspace = true
+leto-ops.workspace = true
+aequitas.workspace = true
+
+[lints]
+workspace = true
