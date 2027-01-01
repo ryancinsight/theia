@@ -225,7 +225,7 @@ fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
 struct VertexShadowMeta {
     view_count: u16,
     /// Relative noise-aware multi-view luminance spread
-    /// `((lum_max - lum_min - 4.0).max(0.0) / lum_max.max(24.0))` in `[0, 1]`.
+    /// `((lum_max - lum_min - 4.0).max(0.0) / lum_max.max(32.0))` in `[0, 1]`.
     lum_spread: f32,
 }
 
@@ -287,7 +287,7 @@ fn apply_mesh_shadow_lift(per_vert: &mut [([u8; 3], VertexShadowMeta)], strength
             _ => 1.0,
         };
         let atten = if view_conf > 0.0 {
-            let spread_ev = smoothstep(0.04, 0.15, f64::from(m.lum_spread));
+            let spread_ev = smoothstep(0.08, 0.32, f64::from(m.lum_spread));
             let mid_ev = smoothstep(0.06, 0.15, u);
             let evidence = 1.0 - (1.0 - spread_ev) * (1.0 - mid_ev);
             1.0 - 0.65 * view_conf * (1.0 - evidence)
@@ -385,10 +385,10 @@ pub fn color_mesh_vertices_with_config<C: CameraModel<f64> + Sync>(
                 lum_max = lum_max.max(lum);
             }
             // Subtract a modest 8-bit quantization / low-light read-noise deadband (4.0 DN ≈ ±2 DN)
-            // and floor the denominator at 24.0 so very dark vertices (lum <= 10) with small sensor
-            // noise do not saturate `lum_spread` and lose dark-albedo protection, while genuine cast
-            // shadows spanning tens of gray levels still trigger full lift.
-            ((lum_max - lum_min - 4.0).max(0.0) / lum_max.max(24.0)).clamp(0.0, 1.0) as f32
+            // and floor the denominator at 32.0 (paired with smoothstep(0.08, 0.32)) so very dark
+            // vertices and ±4 DN high-ISO read noise stay damped while genuine cast shadows
+            // spanning tens of gray levels still trigger full lift.
+            ((lum_max - lum_min - 4.0).max(0.0) / lum_max.max(32.0)).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
@@ -671,6 +671,26 @@ mod tests {
         let clean10 = run_case(10, 0);
         let noisy10_2 = run_case(10, 2);
         assert_eq!(noisy10_2, clean10, "±2 DN noise broke lum=10 protection");
+
+        // At lum=20, ±3 DN stays exactly at clean protection, ±4 DN high-ISO read noise stays
+        // strongly damped, and a genuine ±12 DN cast shadow still receives substantial lift.
+        let clean20 = run_case(20, 0);
+        let noisy20_3 = run_case(20, 3);
+        let noisy20_4 = run_case(20, 4);
+        let cast20_12 = run_case(20, 12);
+        assert_eq!(noisy20_3, clean20, "±3 DN noise broke lum=20 protection");
+        assert!(
+            lum(noisy20_4) < lum(clean20) + 3.0,
+            "±4 DN high-ISO noise at lum=20 over-lifted: clean={:.2} noisy4={:.2}",
+            lum(clean20),
+            lum(noisy20_4)
+        );
+        assert!(
+            lum(cast20_12) > lum(noisy20_4) + 10.0,
+            "cast shadow at lum=20 ({:.2}) should lift strongly above ±4 DN noise ({:.2})",
+            lum(cast20_12),
+            lum(noisy20_4)
+        );
 
         // Permanently occluded matte surface (spread=0, >=3 views) stays conservatively attenuated.
         let matte36 = run_case(36, 0);

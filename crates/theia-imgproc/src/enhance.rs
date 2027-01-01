@@ -830,14 +830,32 @@ fn sobel_mag_at(buf: &[u8], w: usize, x: usize, y: usize) -> f64 {
     gx.hypot(gy)
 }
 
+#[inline]
+fn laplacian_abs_at(buf: &[u8], w: usize, x: usize, y: usize) -> f64 {
+    let c = f64::from(buf[y * w + x]);
+    let l = f64::from(buf[y * w + x - 1]);
+    let r = f64::from(buf[y * w + x + 1]);
+    let t = f64::from(buf[(y - 1) * w + x]);
+    let b = f64::from(buf[(y + 1) * w + x]);
+    // Half-Laplacian matches Sobel's 4a scale on a 1-px checkerboard of amplitude ±a.
+    0.5 * (4.0 * c - l - r - t - b).abs()
+}
+
+#[inline]
+fn mean_or_zero(sum: f64, cnt: usize) -> f64 {
+    if cnt > 0 { sum / cnt as f64 } else { 0.0 }
+}
+
 /// Evaluate shadow-aware perceptual contrast fitness (higher is better) of candidate image
 /// `enhanced` relative to `original`.
 ///
 /// Combines foreground Shannon entropy, Munteanu–Rosa Sobel edge richness
 /// `ln(ln(E_sum + 1) + 1) * (n_edges / N_fg)`, shadow-zone entropy & gradient recovery, a
-/// clipping + flat-region Sobel noise-amplification penalty (excess gradient where original
-/// Sobel magnitude `< 24`), and a bright-zone fidelity penalty so metaheuristic optimizers
-/// (`GWO`, `BAT`) recover shadow detail without blowing out highlights or amplifying noise.
+/// clipping + flat-region Sobel/half-Laplacian noise-amplification penalty (excess gradient or
+/// Sobel-scaled `0.5 * |4c - l - r - t - b|` where original Sobel magnitude `< 24` and
+/// half-Laplacian `< 24`, catching both smooth-area blotches and 1-px alternating grain), and a bright-zone fidelity penalty so
+/// metaheuristic optimizers (`GWO`, `BAT`) recover shadow detail without blowing out highlights
+/// or amplifying noise.
 #[must_use]
 pub fn contrast_fitness(
     original: &[u8],
@@ -899,6 +917,8 @@ pub fn contrast_fitness(
             }
             let omag = sobel_mag_at(original, w, x, y);
             let mag = sobel_mag_at(enhanced, w, x, y);
+            let olap = laplacian_abs_at(original, w, x, y);
+            let elap = laplacian_abs_at(enhanced, w, x, y);
             edge_sum += mag;
             if mag > 40.0 {
                 edge_cnt += 1;
@@ -907,30 +927,18 @@ pub fn contrast_fitness(
                 sh_grad_sum += mag;
                 sh_grad_cnt += 1;
             }
-            if omag < 24.0 {
-                flat_noise_sum += (mag - omag).max(0.0);
+            if omag < 24.0 && olap < 24.0 {
+                flat_noise_sum += (mag - omag).max(elap - olap).max(0.0);
                 flat_cnt += 1;
             }
         }
     }
     let mr_edge = (edge_sum.ln_1p()).ln_1p() * (edge_cnt as f64 / fg_count as f64);
-    let sh_grad = if sh_grad_cnt > 0 {
-        (sh_grad_sum / sh_grad_cnt as f64).ln_1p()
-    } else {
-        0.0
-    };
-    let flat_noise = if flat_cnt > 0 {
-        (flat_noise_sum / flat_cnt as f64) / 255.0
-    } else {
-        0.0
-    };
+    let sh_grad = mean_or_zero(sh_grad_sum, sh_grad_cnt).ln_1p();
+    let flat_noise = mean_or_zero(flat_noise_sum, flat_cnt) / 255.0;
     let clip_frac = new_clip as f64 / fg_count as f64;
     let shadow_presence = ((sh_count as f64 / fg_count as f64) / 0.20).clamp(0.0, 1.0);
-    let lit_drift = if lit_count > 0 {
-        (lit_drift_sum / lit_count as f64) / 255.0
-    } else {
-        0.0
-    };
+    let lit_drift = mean_or_zero(lit_drift_sum, lit_count) / 255.0;
     let lit_fidelity_mult = 1.0 + 7.0 * (1.0 - shadow_presence);
     finite_or_zero(cfg.entropy_weight) * h_fg
         + finite_or_zero(cfg.edge_weight) * mr_edge
@@ -1839,6 +1847,49 @@ mod tests {
         assert!(
             fit_noisy < fit_clean,
             "expected strong flat-region noise to reduce fitness below clean: noisy={fit_noisy:.4} vs clean={fit_clean:.4}"
+        );
+    }
+
+    #[test]
+    fn contrast_fitness_penalizes_1px_checkerboard_grain() {
+        let flat_orig = vec![128u8; 32 * 32];
+        let mut checker = flat_orig.clone();
+        for y in 0..32usize {
+            for x in 0..32usize {
+                checker[y * 32 + x] = if (x + y) % 2 == 0 { 140 } else { 116 };
+            }
+        }
+        let fit_clean = contrast_fitness(
+            &flat_orig,
+            &flat_orig,
+            32,
+            32,
+            ContrastFitnessConfig::default(),
+        );
+        let fit_checker = contrast_fitness(
+            &flat_orig,
+            &checker,
+            32,
+            32,
+            ContrastFitnessConfig::default(),
+        );
+        let fit_checker_unpenalized = contrast_fitness(
+            &flat_orig,
+            &checker,
+            32,
+            32,
+            ContrastFitnessConfig {
+                clip_penalty: 0.0,
+                ..ContrastFitnessConfig::default()
+            },
+        );
+        assert!(
+            fit_checker < fit_checker_unpenalized - 2.0,
+            "expected clip_penalty to penalize 1-px checkerboard grain: pen={fit_checker:.4} vs unpen={fit_checker_unpenalized:.4}"
+        );
+        assert!(
+            fit_checker < fit_clean,
+            "expected 1-px checkerboard grain below clean fitness: checker={fit_checker:.4} vs clean={fit_clean:.4}"
         );
     }
 }
