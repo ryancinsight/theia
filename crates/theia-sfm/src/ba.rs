@@ -7,10 +7,9 @@
 
 use athena_core::{
     AbsoluteTolerance, Cg, CgWorkspace, ConvergencePolicy, Identity, KrylovBackend, LinearOperator,
-    RelativeTolerance,
+    Preconditioner, RelativeTolerance,
 };
 use athena_leto::{BorrowedDenseOperator, LetoBackend, LetoBackendError};
-use core::cell::RefCell;
 use core::marker::PhantomData;
 use leto::{Array1, Array2, FixedMatrix, FixedVector, Vector2, Vector3};
 use leto_ops::application::sparse::{CooMatrix, CsrMatrix, OrderingStrategy, SparseLuSolver};
@@ -139,19 +138,17 @@ impl Default for IterativePcg {
     }
 }
 
-/// Zero-copy symmetrically Jacobi-scaled CSR operator `D^{-1/2} S D^{-1/2}` delegating `SpMV`
-/// to Atlas SSOT `leto_ops::spmv_into` with a reusable scratch vector (zero per-CG-iteration
-/// heap allocations or matrix clones inside `IterativePcg`).
-struct ScaledCsrOperator<'a> {
+/// Zero-copy unscaled CSR linear operator delegating `SpMV` directly to Atlas SSOT
+/// `leto_ops::spmv_into` with zero scratch allocations per CG iteration.
+struct CsrLinearOperator<'a> {
     csr: &'a CsrMatrix<f64>,
-    inv_sqrt_d: &'a [f64],
-    scratch: RefCell<Array1<f64>>,
+    dim: usize,
 }
 
-impl LinearOperator<LetoBackend<f64>> for ScaledCsrOperator<'_> {
+impl LinearOperator<LetoBackend<f64>> for CsrLinearOperator<'_> {
     #[inline]
     fn dimension(&self) -> usize {
-        self.inv_sqrt_d.len()
+        self.dim
     }
 
     fn apply(
@@ -160,22 +157,173 @@ impl LinearOperator<LetoBackend<f64>> for ScaledCsrOperator<'_> {
         input: <LetoBackend<f64> as KrylovBackend>::View<'_>,
         mut output: <LetoBackend<f64> as KrylovBackend>::ViewMut<'_>,
     ) -> core::result::Result<(), LetoBackendError> {
-        let in_slice = input
-            .as_slice()
-            .ok_or(LetoBackendError::NonContiguousVector)?;
         let out_slice = output
             .as_mut_slice()
             .ok_or(LetoBackendError::NonContiguousVector)?;
-        let mut x_arr = self.scratch.borrow_mut();
-        let x_slice = x_arr
-            .as_slice_mut()
-            .ok_or(LetoBackendError::NonContiguousVector)?;
-        for ((dst, &inp), &sd) in x_slice.iter_mut().zip(in_slice).zip(self.inv_sqrt_d) {
-            *dst = inp * sd;
+        spmv_into(self.csr, &input, out_slice)?;
+        Ok(())
+    }
+}
+
+/// Factor an `N×N` symmetric matrix into lower-triangular Cholesky `L` (`L L^T = A`) in place.
+/// Falls back to a strictly positive diagonal factor if any pivot is non-positive or non-finite.
+fn cholesky_factor_small(a: &mut [f64], n: usize) {
+    let mut diag = [0.0_f64; 9];
+    for i in 0..n {
+        diag[i] = a[i * n + i];
+    }
+    let mut ok = true;
+    for i in 0..n {
+        for j in 0..=i {
+            let mut sum = a[i * n + j];
+            for k in 0..j {
+                sum -= a[i * n + k] * a[j * n + k];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 1e-18 {
+                    ok = false;
+                    break;
+                }
+                a[i * n + j] = sum.sqrt();
+            } else {
+                let d = a[j * n + j];
+                if !d.is_finite() || d <= 1e-18 {
+                    ok = false;
+                    break;
+                }
+                a[i * n + j] = sum / d;
+            }
         }
-        spmv_into(self.csr, &x_arr.view(), out_slice)?;
-        for (out, &sd) in out_slice.iter_mut().zip(self.inv_sqrt_d.iter()) {
-            *out *= sd;
+        if !ok {
+            break;
+        }
+    }
+    if !ok {
+        a.fill(0.0);
+        for i in 0..n {
+            let d = diag[i];
+            a[i * n + i] = if d.is_finite() && d > 1e-18 {
+                d.sqrt()
+            } else {
+                1.0
+            };
+        }
+    }
+}
+
+#[inline]
+fn cholesky_solve_small(l: &[f64], n: usize, r: &[f64], z: &mut [f64]) {
+    let mut y = [0.0_f64; 9];
+    for i in 0..n {
+        let mut s = r[i];
+        let row = i * n;
+        for k in 0..i {
+            s -= l[row + k] * y[k];
+        }
+        y[i] = s / l[row + i];
+    }
+    for i in (0..n).rev() {
+        let mut s = y[i];
+        for k in (i + 1)..n {
+            s -= l[k * n + i] * z[k];
+        }
+        z[i] = s / l[i * n + i];
+    }
+}
+
+/// Strictly SPD `6×6` block-Jacobi Cholesky preconditioner for reduced camera Schur complements
+/// (plus an optional trailing `rem <= 9` shared-intrinsics block).
+///
+/// Stores all camera factors in a single contiguous `Vec<[f64; 36]>` (`O(n_cams)` RAM) and solves
+/// each block with zero heap allocations inside [`Preconditioner::apply`].
+struct BlockJacobi6x6Preconditioner {
+    blocks6: Vec<[f64; 36]>,
+    tail: Option<(usize, [f64; 81])>,
+}
+
+impl BlockJacobi6x6Preconditioner {
+    fn from_csr(dim: usize, csr: &CsrMatrix<f64>) -> Self {
+        let n_full = dim / 6;
+        let rem = dim % 6;
+        let (vals, cols, row_ptr) = csr.as_parts();
+        let mut blocks6 = Vec::with_capacity(n_full);
+        for b in 0..n_full {
+            let base = b * 6;
+            let mut blk = [0.0_f64; 36];
+            for local_r in 0..6 {
+                let row = base + local_r;
+                for p in row_ptr[row]..row_ptr[row + 1] {
+                    let col = cols[p];
+                    if col >= base && col < base + 6 {
+                        blk[local_r * 6 + (col - base)] = vals[p];
+                    }
+                }
+            }
+            for i in 0..6 {
+                for j in (i + 1)..6 {
+                    let sym = 0.5 * (blk[i * 6 + j] + blk[j * 6 + i]);
+                    blk[i * 6 + j] = sym;
+                    blk[j * 6 + i] = sym;
+                }
+            }
+            cholesky_factor_small(&mut blk, 6);
+            blocks6.push(blk);
+        }
+        let tail = if rem > 0 && rem <= 9 {
+            let base = n_full * 6;
+            let mut blk = [0.0_f64; 81];
+            for local_r in 0..rem {
+                let row = base + local_r;
+                for p in row_ptr[row]..row_ptr[row + 1] {
+                    let col = cols[p];
+                    if col >= base && col < base + rem {
+                        blk[local_r * rem + (col - base)] = vals[p];
+                    }
+                }
+            }
+            for i in 0..rem {
+                for j in (i + 1)..rem {
+                    let sym = 0.5 * (blk[i * rem + j] + blk[j * rem + i]);
+                    blk[i * rem + j] = sym;
+                    blk[j * rem + i] = sym;
+                }
+            }
+            cholesky_factor_small(&mut blk[..rem * rem], rem);
+            Some((rem, blk))
+        } else {
+            None
+        };
+        Self { blocks6, tail }
+    }
+}
+
+impl Preconditioner<LetoBackend<f64>> for BlockJacobi6x6Preconditioner {
+    fn apply(
+        &self,
+        _backend: &LetoBackend<f64>,
+        residual: <LetoBackend<f64> as KrylovBackend>::View<'_>,
+        mut output: <LetoBackend<f64> as KrylovBackend>::ViewMut<'_>,
+    ) -> core::result::Result<(), LetoBackendError> {
+        let r = residual
+            .as_slice()
+            .ok_or(LetoBackendError::NonContiguousVector)?;
+        let z = output
+            .as_mut_slice()
+            .ok_or(LetoBackendError::NonContiguousVector)?;
+        for (b, l) in self.blocks6.iter().enumerate() {
+            let off = b * 6;
+            cholesky_solve_small(l, 6, &r[off..off + 6], &mut z[off..off + 6]);
+        }
+        let tail_off = self.blocks6.len() * 6;
+        if let Some((rem, ref l)) = self.tail {
+            cholesky_solve_small(
+                &l[..rem * rem],
+                rem,
+                &r[tail_off..tail_off + rem],
+                &mut z[tail_off..tail_off + rem],
+            );
+        } else if tail_off < z.len() {
+            z[tail_off..].copy_from_slice(&r[tail_off..]);
         }
         Ok(())
     }
@@ -226,27 +374,10 @@ impl SchurSolver for IterativePcg {
         if dim == 0 {
             return Some(Vec::new());
         }
-        let diag = csr.diagonal();
-        let inv_sqrt_d: Vec<f64> = diag
-            .iter()
-            .map(|&d| {
-                if d > 1e-18 && d.is_finite() {
-                    1.0 / d.sqrt()
-                } else {
-                    1.0
-                }
-            })
-            .collect();
-        let b_scaled: Vec<f64> = (0..dim).map(|i| inv_sqrt_d[i] * rhs[i]).collect();
-
         let backend = LetoBackend::<f64>::default();
-        let scratch = Array1::from_vec(dim, vec![0.0_f64; dim]).ok()?;
-        let op = ScaledCsrOperator {
-            csr,
-            inv_sqrt_d: &inv_sqrt_d,
-            scratch: RefCell::new(scratch),
-        };
-        let b = Array1::from_vec(dim, b_scaled).ok()?;
+        let op = CsrLinearOperator { csr, dim };
+        let precond = BlockJacobi6x6Preconditioner::from_csr(dim, csr);
+        let b = Array1::from_vec(dim, rhs.to_vec()).ok()?;
         let mut x = Array1::from_vec(dim, vec![0.0_f64; dim]).ok()?;
         let mut ws = CgWorkspace::new(&backend, dim).ok()?;
         let policy = ConvergencePolicy::new(
@@ -255,8 +386,8 @@ impl SchurSolver for IterativePcg {
             self.max_iterations,
         )
         .ok()?;
-        let _report = Cg::solve_into(&backend, &op, &Identity, &b, &mut x, &mut ws, policy).ok()?;
-        Some((0..dim).map(|i| x[i] * inv_sqrt_d[i]).collect())
+        let _report = Cg::solve_into(&backend, &op, &precond, &b, &mut x, &mut ws, policy).ok()?;
+        Some(x.iter().copied().collect())
     }
 }
 
@@ -2510,35 +2641,37 @@ mod tests {
             6
         );
 
-        // 2. Verify ScaledCsrOperator reuses its internal scratch cleanly across consecutive applies.
-        let mut coo = CooMatrix::<f64>::new(2, 2);
-        coo.push(0, 0, 4.0);
-        coo.push(0, 1, 1.0);
-        coo.push(1, 0, 1.0);
-        coo.push(1, 1, 9.0);
-        let csr = coo.to_csr();
-        let inv_sqrt_d = [0.5_f64, 1.0 / 3.0];
-        let op = ScaledCsrOperator {
-            csr: &csr,
-            inv_sqrt_d: &inv_sqrt_d,
-            scratch: RefCell::new(Array1::from_vec(2, vec![0.0_f64; 2]).unwrap()),
-        };
-        let backend = LetoBackend::<f64>::default();
-        for (inp, expected) in [
-            ([2.0_f64, 3.0], [2.5, 10.0 / 3.0]),
-            ([-4.0, 6.0], [-3.0, 16.0 / 3.0]),
-        ] {
-            let x = Array1::from_vec(2, inp.to_vec()).unwrap();
-            let mut y = Array1::from_vec(2, vec![0.0_f64; 2]).unwrap();
-            op.apply(&backend, x.view(), y.view_mut()).unwrap();
-            for i in 0..2 {
-                assert!(
-                    (y[i] - expected[i]).abs() < 1e-12,
-                    "idx={i}: got {}, expected {}",
-                    y[i],
-                    expected[i]
-                );
+        // 2. Verify CsrLinearOperator + BlockJacobi6x6Preconditioner satisfy M^{-1} (A x) = x
+        // on a coupled 6×6 camera block plus 2×2 shared-intrinsics tail block.
+        let dim = 8usize;
+        let mut coo = CooMatrix::<f64>::new(dim, dim);
+        for i in 0..6 {
+            coo.push(i, i, 10.0 + i as f64);
+            if i + 1 < 6 {
+                coo.push(i, i + 1, 1.5);
+                coo.push(i + 1, i, 1.5);
             }
+        }
+        coo.push(6, 6, 4.0);
+        coo.push(6, 7, 1.0);
+        coo.push(7, 6, 1.0);
+        coo.push(7, 7, 9.0);
+        let csr = coo.to_csr();
+        let op = CsrLinearOperator { csr: &csr, dim };
+        let precond = BlockJacobi6x6Preconditioner::from_csr(dim, &csr);
+        let backend = LetoBackend::<f64>::default();
+        let x = Array1::from_vec(dim, vec![1.0, -2.0, 0.5, 3.0, -1.5, 2.0, 0.25, -0.75]).unwrap();
+        let mut ax = Array1::from_vec(dim, vec![0.0_f64; dim]).unwrap();
+        let mut rec = Array1::from_vec(dim, vec![0.0_f64; dim]).unwrap();
+        op.apply(&backend, x.view(), ax.view_mut()).unwrap();
+        precond.apply(&backend, ax.view(), rec.view_mut()).unwrap();
+        for i in 0..dim {
+            assert!(
+                (rec[i] - x[i]).abs() < 1e-12,
+                "idx={i}: got {}, expected {}",
+                rec[i],
+                x[i]
+            );
         }
     }
 }

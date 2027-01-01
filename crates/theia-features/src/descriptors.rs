@@ -320,6 +320,68 @@ fn gaussian_kernel_f32(sigma: f32) -> Vec<f32> {
     k
 }
 
+fn blur_horiz_row(src_row: &[f32], tmp_row: &mut [f32], k: &[f32], r: usize) {
+    let w = src_row.len();
+    let w_max = (w - 1) as isize;
+    let k_len = k.len();
+    let left_end = r.min(w);
+    for (x, slot) in tmp_row.iter_mut().enumerate().take(left_end) {
+        let mut acc = 0.0_f32;
+        for (ki, &wt) in k.iter().enumerate() {
+            let sx = (x as isize + ki as isize - r as isize).clamp(0, w_max) as usize;
+            acc += src_row[sx] * wt;
+        }
+        *slot = acc;
+    }
+    if w > 2 * r {
+        for (x, slot) in tmp_row.iter_mut().enumerate().take(w - r).skip(r) {
+            let base = x - r;
+            let mut acc = 0.0_f32;
+            for ki in 0..k_len {
+                acc += src_row[base + ki] * k[ki];
+            }
+            *slot = acc;
+        }
+        for (x, slot) in tmp_row.iter_mut().enumerate().skip(w - r) {
+            let mut acc = 0.0_f32;
+            for (ki, &wt) in k.iter().enumerate() {
+                let sx = (x as isize + ki as isize - r as isize).clamp(0, w_max) as usize;
+                acc += src_row[sx] * wt;
+            }
+            *slot = acc;
+        }
+    } else {
+        for (x, slot) in tmp_row.iter_mut().enumerate().skip(left_end) {
+            let mut acc = 0.0_f32;
+            for (ki, &wt) in k.iter().enumerate() {
+                let sx = (x as isize + ki as isize - r as isize).clamp(0, w_max) as usize;
+                acc += src_row[sx] * wt;
+            }
+            *slot = acc;
+        }
+    }
+}
+
+fn blur_vert_row(
+    tmp: &[f32],
+    dst_row: &mut [f32],
+    w: usize,
+    h: usize,
+    y: usize,
+    k: &[f32],
+    r: usize,
+) {
+    let h_max = (h - 1) as isize;
+    dst_row.fill(0.0);
+    for (ki, &wt) in k.iter().enumerate() {
+        let sy = (y as isize + ki as isize - r as isize).clamp(0, h_max) as usize;
+        let src_row = &tmp[sy * w..sy * w + w];
+        for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
+            *d += s * wt;
+        }
+    }
+}
+
 fn blur_separable_f32(
     src: &[f32],
     w: usize,
@@ -330,81 +392,52 @@ fn blur_separable_f32(
 ) {
     let k = gaussian_kernel_f32(sigma);
     let r = k.len() / 2;
-    tmp.resize(w * h, 0.0);
-    dst.resize(w * h, 0.0);
+    let n = w * h;
+    tmp.resize(n, 0.0);
+    dst.resize(n, 0.0);
     if r == 0 || w == 0 || h == 0 {
-        dst.copy_from_slice(&src[..w * h]);
+        dst[..n].copy_from_slice(&src[..n]);
         return;
     }
-    let w_max = (w - 1) as isize;
-    let h_max = (h - 1) as isize;
-    let k_len = k.len();
-    for y in 0..h {
-        let row = y * w;
-        let left_end = r.min(w);
-        for x in 0..left_end {
-            let mut acc = 0.0_f32;
-            for (ki, &wt) in k.iter().enumerate() {
-                let sx = (x as isize + ki as isize - r as isize).clamp(0, w_max) as usize;
-                acc += src[row + sx] * wt;
-            }
-            tmp[row + x] = acc;
+    if n >= 32_768 {
+        moirai::for_each_chunk_mut_enumerated_with::<moirai::Parallel, _, _>(
+            &mut tmp[..n],
+            w,
+            |y, tmp_row| {
+                blur_horiz_row(&src[y * w..y * w + w], tmp_row, &k, r);
+            },
+        );
+        let tmp_ref = &tmp[..n];
+        moirai::for_each_chunk_mut_enumerated_with::<moirai::Parallel, _, _>(
+            &mut dst[..n],
+            w,
+            |y, dst_row| {
+                blur_vert_row(tmp_ref, dst_row, w, h, y, &k, r);
+            },
+        );
+    } else {
+        for y in 0..h {
+            blur_horiz_row(&src[y * w..y * w + w], &mut tmp[y * w..y * w + w], &k, r);
         }
-        if w > 2 * r {
-            let src_row = &src[row..row + w];
-            let tmp_row = &mut tmp[row..row + w];
-            for (x, slot) in tmp_row.iter_mut().enumerate().take(w - r).skip(r) {
-                let base = x - r;
-                let mut acc = 0.0_f32;
-                for ki in 0..k_len {
-                    acc += src_row[base + ki] * k[ki];
-                }
-                *slot = acc;
-            }
-            for x in (w - r)..w {
-                let mut acc = 0.0_f32;
-                for (ki, &wt) in k.iter().enumerate() {
-                    let sx = (x as isize + ki as isize - r as isize).clamp(0, w_max) as usize;
-                    acc += src[row + sx] * wt;
-                }
-                tmp[row + x] = acc;
-            }
-        } else {
-            for x in left_end..w {
-                let mut acc = 0.0_f32;
-                for (ki, &wt) in k.iter().enumerate() {
-                    let sx = (x as isize + ki as isize - r as isize).clamp(0, w_max) as usize;
-                    acc += src[row + sx] * wt;
-                }
-                tmp[row + x] = acc;
-            }
-        }
-    }
-    for y in 0..h {
-        let out_row = y * w;
-        let dst_row = &mut dst[out_row..out_row + w];
-        dst_row.fill(0.0);
-        for (ki, &wt) in k.iter().enumerate() {
-            let sy = (y as isize + ki as isize - r as isize).clamp(0, h_max) as usize;
-            let src_row = &tmp[sy * w..sy * w + w];
-            for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
-                *d += s * wt;
-            }
+        let tmp_ref = &tmp[..n];
+        for y in 0..h {
+            blur_vert_row(tmp_ref, &mut dst[y * w..y * w + w], w, h, y, &k, r);
         }
     }
 }
 
-fn downsample_half_f32(src: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
+fn downsample_half_f32_into(src: &[f32], w: usize, h: usize, dst: &mut Vec<f32>) -> (usize, usize) {
     let nw = w / 2;
     let nh = h / 2;
-    let mut dst = Vec::with_capacity(nw * nh);
+    dst.clear();
+    dst.reserve(nw * nh);
     for y in 0..nh {
         let row = (y * 2) * w;
         for x in 0..nw {
             dst.push(src[row + x * 2]);
         }
     }
-    (dst, nw, nh)
+    (nw, nh)
 }
 
 fn solve_3x3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
@@ -430,7 +463,14 @@ fn solve_3x3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
     (x0.is_finite() && x1.is_finite() && x2.is_finite()).then_some([x0, x1, x2])
 }
 
-fn dominant_orientation(plane: &[f32], w: usize, h: usize, cx: f32, cy: f32, sigma: f32) -> f32 {
+fn dominant_orientations(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    sigma: f32,
+) -> ([f32; 4], usize) {
     let mut hist = [0.0_f32; 36];
     let win_sigma = 1.5 * sigma;
     let radius = (win_sigma * 3.0).round().max(3.0) as isize;
@@ -460,25 +500,59 @@ fn dominant_orientation(plane: &[f32], w: usize, h: usize, cx: f32, cy: f32, sig
             hist[bin] += mag * wt;
         }
     }
-    let mut best_bin = 0usize;
-    let mut best_val = -1.0_f32;
-    for (i, &v) in hist.iter().enumerate() {
-        if v > best_val {
-            best_val = v;
-            best_bin = i;
+    // Lowe's 6-pass circular [1/3, 1/3, 1/3] histogram smoothing.
+    let mut sm = [0.0_f32; 36];
+    for _ in 0..6 {
+        for i in 0..36 {
+            sm[i] = (hist[(i + 35) % 36] + hist[i] + hist[(i + 1) % 36]) * (1.0 / 3.0);
+        }
+        hist = sm;
+    }
+    let max_val = hist.iter().copied().fold(0.0_f32, f32::max);
+    if max_val <= 1e-8 {
+        return ([0.0; 4], 1);
+    }
+    let thresh = 0.8 * max_val;
+    let mut peaks = [(0.0_f32, 0.0_f32); 4];
+    let mut count = 0usize;
+    for i in 0..36 {
+        let l = hist[(i + 35) % 36];
+        let c = hist[i];
+        let r = hist[(i + 1) % 36];
+        if c >= thresh && c >= l && c > r {
+            let denom = l - 2.0 * c + r;
+            let offset = if denom.abs() > 1e-8 {
+                (0.5 * (l - r) / denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            };
+            let angle = ((i as f32 + 0.5 + offset) * (2.0 * core::f32::consts::PI / 36.0))
+                - core::f32::consts::PI;
+            if count < 4 {
+                peaks[count] = (c, angle);
+                count += 1;
+            } else if c > peaks[3].0 {
+                peaks[3] = (c, angle);
+            }
+            // Keep strongest peaks first.
+            let mut k = count.saturating_sub(1);
+            while k > 0 && peaks[k].0 > peaks[k - 1].0 {
+                peaks.swap(k, k - 1);
+                k -= 1;
+            }
         }
     }
-    let l = hist[(best_bin + 35) % 36];
-    let c = hist[best_bin];
-    let r = hist[(best_bin + 1) % 36];
-    let denom = l - 2.0 * c + r;
-    let offset = if denom.abs() > 1e-8 {
-        (0.5 * (l - r) / denom).clamp(-0.5, 0.5)
-    } else {
-        0.0
-    };
-    ((best_bin as f32 + 0.5 + offset) * (2.0 * core::f32::consts::PI / 36.0))
-        - core::f32::consts::PI
+    if count == 0 {
+        let best_bin = hist
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(i, _)| i);
+        let angle = ((best_bin as f32 + 0.5) * (2.0 * core::f32::consts::PI / 36.0))
+            - core::f32::consts::PI;
+        return ([angle, 0.0, 0.0, 0.0], 1);
+    }
+    (peaks.map(|p| p.1), count)
 }
 
 fn rotated_root_sift_descriptor(
@@ -495,7 +569,7 @@ fn rotated_root_sift_descriptor(
     let sin_a = angle.sin();
     let cell_width = (3.0 * sigma).max(2.0);
     let radius = (cell_width * core::f32::consts::SQRT_2 * 2.5).ceil() as isize;
-    let half_w = radius.min(20);
+    let half_w = radius.min(48);
     let inv_cell = 1.0 / cell_width;
     let inv_sig2 = 0.5 / 4.0; // Gaussian window over 4x4 descriptor grid (sigma = 2 cells)
 
@@ -553,6 +627,12 @@ fn rotated_root_sift_descriptor(
             }
         }
     }
+    // Lowe illumination clamp: L2-normalize -> clamp <= 0.2 -> re-normalize.
+    let l2 = desc.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-8);
+    let inv_l2 = 1.0 / l2;
+    for v in &mut desc {
+        *v = (*v * inv_l2).min(0.2);
+    }
     // RootSIFT: L1 normalize, elementwise sqrt (Hellinger kernel), quantize to u8.
     let l1 = desc.iter().sum::<f32>().max(1e-8);
     desc.map(|v| ((v / l1).sqrt() * 512.0).round().clamp(0.0, 255.0) as u8)
@@ -578,6 +658,12 @@ pub fn extract_dog_sift<M: MaskPredicate>(
     let k_step = 2.0_f32.powf(1.0 / s_per_oct as f32);
     let edge_thresh = (cfg.edge_ratio + 1.0).powi(2) / cfg.edge_ratio.max(1e-4);
 
+    // Account for assumed camera base blur sigma_n = 0.5 on octave 0.
+    let init_sigma = if cfg.base_sigma > 0.5 {
+        (cfg.base_sigma * cfg.base_sigma - 0.25).max(0.0).sqrt()
+    } else {
+        cfg.base_sigma
+    };
     let mut base_plane: Vec<f32> = img.as_raw().iter().map(|&v| f32::from(v) / 255.0).collect();
     let mut tmp = Vec::with_capacity(base_w * base_h);
     let mut oct_input = Vec::with_capacity(base_w * base_h);
@@ -585,7 +671,7 @@ pub fn extract_dog_sift<M: MaskPredicate>(
         &base_plane,
         base_w,
         base_h,
-        cfg.base_sigma,
+        init_sigma,
         &mut tmp,
         &mut oct_input,
     );
@@ -595,33 +681,48 @@ pub fn extract_dog_sift<M: MaskPredicate>(
     let mut cur_h = base_h;
     let max_oct = if cfg.octaves == 0 { 4 } else { cfg.octaves };
     let mut features = Vec::new();
+    // Reuse Gaussian and DoG plane buffers across octaves to eliminate repeated heap churn.
+    let mut gauss: Vec<Vec<f32>> = (0..n_gauss)
+        .map(|_| Vec::with_capacity(base_w * base_h))
+        .collect();
+    let mut dogs: Vec<Vec<f32>> = (0..(n_gauss - 1))
+        .map(|_| Vec::with_capacity(base_w * base_h))
+        .collect();
+    let mut next_oct_buf = Vec::with_capacity((base_w / 2) * (base_h / 2));
 
     for oct in 0..max_oct {
         if cur_w < 12 || cur_h < 12 {
             break;
         }
-        let mut gauss: Vec<Vec<f32>> = Vec::with_capacity(n_gauss);
-        gauss.push(oct_input.clone());
+        let n_px = cur_w * cur_h;
+        gauss[0].clear();
+        gauss[0].extend_from_slice(&oct_input[..n_px]);
         let mut prev_sigma = cfg.base_sigma;
         for si in 1..n_gauss {
             let target_sigma = cfg.base_sigma * k_step.powi(si as i32);
             let d_sigma = (target_sigma * target_sigma - prev_sigma * prev_sigma)
                 .max(0.0)
                 .sqrt();
-            let mut next = Vec::new();
-            blur_separable_f32(&gauss[si - 1], cur_w, cur_h, d_sigma, &mut tmp, &mut next);
-            gauss.push(next);
+            let (left, right) = gauss.split_at_mut(si);
+            blur_separable_f32(
+                &left[si - 1][..n_px],
+                cur_w,
+                cur_h,
+                d_sigma,
+                &mut tmp,
+                &mut right[0],
+            );
             prev_sigma = target_sigma;
         }
 
-        let mut dogs: Vec<Vec<f32>> = Vec::with_capacity(n_gauss - 1);
         for si in 0..(n_gauss - 1) {
-            let d: Vec<f32> = gauss[si + 1]
-                .iter()
-                .zip(&gauss[si])
-                .map(|(&a, &b)| a - b)
-                .collect();
-            dogs.push(d);
+            dogs[si].clear();
+            dogs[si].extend(
+                gauss[si + 1][..n_px]
+                    .iter()
+                    .zip(&gauss[si][..n_px])
+                    .map(|(&a, &b)| a - b),
+            );
         }
 
         let scale_factor = f64::from(1u32 << oct);
@@ -747,7 +848,7 @@ pub fn extract_dog_sift<M: MaskPredicate>(
                     }
                     let sigma_oct = cfg.base_sigma * k_step.powf((rs as f64 + dx_hat[2]) as f32);
                     let g_plane = &gauss[rs as usize];
-                    let angle = dominant_orientation(
+                    let (angles, n_angles) = dominant_orientations(
                         g_plane,
                         cur_w,
                         cur_h,
@@ -755,31 +856,34 @@ pub fn extract_dog_sift<M: MaskPredicate>(
                         (ry as f64 + dx_hat[1]) as f32,
                         sigma_oct,
                     );
-                    let descriptor = rotated_root_sift_descriptor(
-                        g_plane,
-                        cur_w,
-                        cur_h,
-                        (rx as f64 + dx_hat[0]) as f32,
-                        (ry as f64 + dx_hat[1]) as f32,
-                        sigma_oct,
-                        angle,
-                    );
-                    features.push(SiftFeature {
-                        keypoint: Keypoint {
-                            x: kx,
-                            y: ky,
-                            score: refined_val.abs() as f32,
+                    for &angle in &angles[..n_angles] {
+                        let descriptor = rotated_root_sift_descriptor(
+                            g_plane,
+                            cur_w,
+                            cur_h,
+                            (rx as f64 + dx_hat[0]) as f32,
+                            (ry as f64 + dx_hat[1]) as f32,
+                            sigma_oct,
                             angle,
-                            octave: oct as u8,
-                        },
-                        descriptor,
-                    });
+                        );
+                        features.push(SiftFeature {
+                            keypoint: Keypoint {
+                                x: kx,
+                                y: ky,
+                                score: refined_val.abs() as f32,
+                                angle,
+                                octave: oct as u8,
+                            },
+                            descriptor,
+                        });
+                    }
                 }
             }
         }
 
-        let (next_oct, nw, nh) = downsample_half_f32(&gauss[s_per_oct], cur_w, cur_h);
-        oct_input = next_oct;
+        let (nw, nh) =
+            downsample_half_f32_into(&gauss[s_per_oct][..n_px], cur_w, cur_h, &mut next_oct_buf);
+        core::mem::swap(&mut oct_input, &mut next_oct_buf);
         cur_w = nw;
         cur_h = nh;
     }

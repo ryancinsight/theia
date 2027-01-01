@@ -239,6 +239,63 @@ pub fn filter_depth_maps<C: CameraModel<f64> + Sync>(
     })
 }
 
+/// Remove isolated floating depth pixels in a single parallel pass by requiring at least
+/// `min_neighbors` (in the 8-neighborhood) to be finite, positive, and within `max_rel_diff`
+/// relative depth of the center pixel.
+pub fn prune_isolated_depth_speckles(
+    depth: &mut [f32],
+    w: usize,
+    h: usize,
+    min_neighbors: usize,
+    max_rel_diff: f32,
+) {
+    let n = w.saturating_mul(h);
+    if min_neighbors == 0 || w == 0 || h == 0 || depth.len() < n {
+        return;
+    }
+    let src = depth[..n].to_vec();
+    let wi = w as isize;
+    let hi = h as isize;
+    moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
+        &mut depth[..n],
+        w,
+        |y, out_row| {
+            let row = y * w;
+            for (x, slot) in out_row.iter_mut().enumerate().take(w) {
+                let d0 = src[row + x];
+                if !d0.is_finite() || d0 <= 0.0 {
+                    continue;
+                }
+                let tol = d0 * max_rel_diff;
+                let mut agreed = 0usize;
+                for dy in -1_isize..=1 {
+                    let ny = y as isize + dy;
+                    if ny < 0 || ny >= hi {
+                        continue;
+                    }
+                    let nr = ny as usize * w;
+                    for dx in -1_isize..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = x as isize + dx;
+                        if nx < 0 || nx >= wi {
+                            continue;
+                        }
+                        let dn = src[nr + nx as usize];
+                        if dn.is_finite() && dn > 0.0 && (dn - d0).abs() <= tol {
+                            agreed += 1;
+                        }
+                    }
+                }
+                if agreed < min_neighbors {
+                    *slot = f32::NAN;
+                }
+            }
+        },
+    );
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
