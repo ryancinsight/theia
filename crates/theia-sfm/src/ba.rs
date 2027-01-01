@@ -38,6 +38,43 @@ pub struct BaReport {
     pub iterations: usize,
 }
 
+/// Opaque reusable scratch workspace owned by [`BundleAdjuster`] across Levenberg–Marquardt iterations.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct SolverScratch {
+    pcg: Option<PcgSolveWorkspace>,
+}
+
+struct PcgSolveWorkspace {
+    dim: usize,
+    backend: LetoBackend<f64>,
+    cg_ws: CgWorkspace<LetoBackend<f64>>,
+    b: Array1<f64>,
+    x: Array1<f64>,
+    precond: BlockJacobi6x6Preconditioner,
+}
+
+impl PcgSolveWorkspace {
+    fn new(dim: usize) -> Option<Self> {
+        let backend = LetoBackend::<f64>::default();
+        let cg_ws = CgWorkspace::new(&backend, dim).ok()?;
+        let b = Array1::from_vec(dim, vec![0.0_f64; dim]).ok()?;
+        let x = Array1::from_vec(dim, vec![0.0_f64; dim]).ok()?;
+        let precond = BlockJacobi6x6Preconditioner {
+            blocks6: Vec::with_capacity(dim / 6),
+            tail: None,
+        };
+        Some(Self {
+            dim,
+            backend,
+            cg_ws,
+            b,
+            x,
+            precond,
+        })
+    }
+}
+
 /// Compile-time linear solver strategy for the reduced camera Schur system `S Δc = rhs`.
 pub trait SchurSolver: Default {
     /// Whether this solver operates natively on a block-sparse CSR reduced Schur matrix
@@ -63,6 +100,19 @@ pub trait SchurSolver: Default {
             }
         }
         self.solve_reduced(dim, &dense, rhs)
+    }
+
+    /// Optional workspace-reusing inexact-Newton CSR solve for iterative Krylov solvers.
+    #[doc(hidden)]
+    fn solve_reduced_csr_inexact(
+        &self,
+        dim: usize,
+        csr: &CsrMatrix<f64>,
+        rhs: &[f64],
+        _lm_iter: usize,
+        _scratch: &mut SolverScratch,
+    ) -> Option<Vec<f64>> {
+        self.solve_reduced_csr(dim, csr, rhs)
     }
 }
 
@@ -243,10 +293,20 @@ struct BlockJacobi6x6Preconditioner {
 
 impl BlockJacobi6x6Preconditioner {
     fn from_csr(dim: usize, csr: &CsrMatrix<f64>) -> Self {
+        let mut pre = Self {
+            blocks6: Vec::with_capacity(dim / 6),
+            tail: None,
+        };
+        pre.update_from_csr(dim, csr);
+        pre
+    }
+
+    fn update_from_csr(&mut self, dim: usize, csr: &CsrMatrix<f64>) {
         let n_full = dim / 6;
         let rem = dim % 6;
         let (vals, cols, row_ptr) = csr.as_parts();
-        let mut blocks6 = Vec::with_capacity(n_full);
+        self.blocks6.clear();
+        self.blocks6.reserve(n_full);
         for b in 0..n_full {
             let base = b * 6;
             let mut blk = [0.0_f64; 36];
@@ -267,9 +327,9 @@ impl BlockJacobi6x6Preconditioner {
                 }
             }
             cholesky_factor_small(&mut blk, 6);
-            blocks6.push(blk);
+            self.blocks6.push(blk);
         }
-        let tail = if rem > 0 && rem <= 9 {
+        self.tail = if rem > 0 && rem <= 9 {
             let base = n_full * 6;
             let mut blk = [0.0_f64; 81];
             for local_r in 0..rem {
@@ -293,7 +353,6 @@ impl BlockJacobi6x6Preconditioner {
         } else {
             None
         };
-        Self { blocks6, tail }
     }
 }
 
@@ -388,6 +447,56 @@ impl SchurSolver for IterativePcg {
         .ok()?;
         let _report = Cg::solve_into(&backend, &op, &precond, &b, &mut x, &mut ws, policy).ok()?;
         Some(x.iter().copied().collect())
+    }
+
+    fn solve_reduced_csr_inexact(
+        &self,
+        dim: usize,
+        csr: &CsrMatrix<f64>,
+        rhs: &[f64],
+        lm_iter: usize,
+        scratch: &mut SolverScratch,
+    ) -> Option<Vec<f64>> {
+        if dim == 0 {
+            return Some(Vec::new());
+        }
+        if scratch.pcg.as_ref().is_none_or(|p| p.dim != dim) {
+            scratch.pcg = PcgSolveWorkspace::new(dim);
+        }
+        let ws = scratch.pcg.as_mut()?;
+        ws.precond.update_from_csr(dim, csr);
+        for (dst, &src) in ws.b.iter_mut().zip(rhs) {
+            *dst = src;
+        }
+        for dst in ws.x.iter_mut() {
+            *dst = 0.0;
+        }
+        // Eisenstat-Walker-style forcing sequence: looser early LM steps save CG SpMV work
+        // while tightening quadratically toward `self.rel_tol` near convergence.
+        let eta = if self.rel_tol >= 0.05 {
+            self.rel_tol
+        } else {
+            let k = (lm_iter + 1) as f64;
+            (0.05 / (k * k)).clamp(self.rel_tol, 0.05)
+        };
+        let op = CsrLinearOperator { csr, dim };
+        let policy = ConvergencePolicy::new(
+            AbsoluteTolerance::from_residual_units(1e-14),
+            RelativeTolerance::from_ratio(eta),
+            self.max_iterations,
+        )
+        .ok()?;
+        let _report = Cg::solve_into(
+            &ws.backend,
+            &op,
+            &ws.precond,
+            &ws.b,
+            &mut ws.x,
+            &mut ws.cg_ws,
+            policy,
+        )
+        .ok()?;
+        Some(ws.x.iter().copied().collect())
     }
 }
 
@@ -1074,13 +1183,25 @@ impl ReducedSchur {
         }
     }
 
-    fn solve<S: SchurSolver>(&self, solver: &S, rhs: &[f64]) -> Option<Vec<f64>> {
+    fn solve<S: SchurSolver>(
+        &self,
+        solver: &S,
+        rhs: &[f64],
+        lm_iter: usize,
+        scratch: &mut SolverScratch,
+    ) -> Option<Vec<f64>> {
         match self {
             Self::Dense { dim, vals } => solver.solve_reduced(*dim, vals, rhs),
-            Self::Sparse(s) => solver.solve_reduced_csr(s.dim, &s.csr, rhs),
+            Self::Sparse(s) => {
+                solver.solve_reduced_csr_inexact(s.dim, &s.csr, rhs, lm_iter, scratch)
+            }
         }
     }
 }
+
+/// Cached point-block inverse `V_d⁻¹`, gradient `g_p`, and undamped diagonal `diag(V)` for
+/// zero-allocation back-substitution and exact Nielsen predicted reduction.
+type PointSchurEntry = (FixedMatrix<f64, 3, 3>, FixedVector<f64, 3>, [f64; 3]);
 
 /// Reusable per-chunk workspace allocated ONCE before the LM loop (eliminating tens of MB of
 /// per-iteration heap churn).
@@ -1090,7 +1211,7 @@ struct ChunkScratch {
     vals: Vec<f64>,
     u_diag: Vec<f64>,
     rhs: Vec<f64>,
-    pt_inv_gp: Vec<(FixedMatrix<f64, 3, 3>, FixedVector<f64, 3>)>,
+    pt_inv_gp: Vec<PointSchurEntry>,
     w_tmp: Vec<(usize, FixedMatrix<f64, 6, 3>)>,
     err: Option<&'static str>,
 }
@@ -1101,7 +1222,7 @@ struct ChunkOutputs<'a> {
     vals: &'a mut [f64],
     u_diag: &'a mut [f64],
     rhs: &'a mut [f64],
-    pt_inv_gp: &'a mut [(FixedMatrix<f64, 3, 3>, FixedVector<f64, 3>)],
+    pt_inv_gp: &'a mut [PointSchurEntry],
     w_tmp: &'a mut Vec<(usize, FixedMatrix<f64, 6, 3>)>,
 }
 
@@ -1174,6 +1295,7 @@ impl ChunkScratch {
                     (
                         FixedMatrix::<f64, 3, 3>::zeros(),
                         FixedVector::<f64, 3>::zeros(),
+                        [0.0; 3],
                     );
                     len
                 ],
@@ -1383,6 +1505,7 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 out.pt_inv_gp[local_i] = (
                     FixedMatrix::<f64, 3, 3>::zeros(),
                     FixedVector::<f64, 3>::zeros(),
+                    [0.0; 3],
                 );
                 continue;
             }
@@ -1398,10 +1521,12 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 let proj = cam.project(q).ok_or("point behind camera")?;
                 let (jp, _) = cam.project_jacobian(q).ok_or("jacobian failed")?;
                 let r = FixedVector::new([o.uv.x - proj.x, o.uv.y - proj.y]);
-                let wt = inp.loss.weight(r.norm_squared());
+                let (wt, [w00, w01, w11]) = inp.loss.triggs_weight_2x2(r[0], r[1]);
+                let w_mat = FixedMatrix::from_rows([[w00, w01], [w01, w11]]);
                 let j_pt = jp * pose.r;
                 let jt_p = j_pt.transpose();
-                vp += (jt_p * j_pt) * wt;
+                let w_j_pt = w_mat * j_pt;
+                vp += jt_p * w_j_pt;
                 gp += jt_p * (r * wt);
                 if inp.fixed_cameras[o.camera_idx] {
                     continue;
@@ -1415,7 +1540,7 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                     }
                 }
                 let jt_c = j_cam.transpose();
-                let u_blk = (jt_c * j_cam) * wt;
+                let u_blk = jt_c * (w_mat * j_cam);
                 let c_off = o.camera_idx * 6;
                 for a in 0..6 {
                     out.u_diag[c_off + a] += u_blk[(a, a)];
@@ -1426,7 +1551,7 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 for a in 0..6 {
                     out.rhs[c_off + a] += gc_blk[a];
                 }
-                let w_blk = (jt_c * j_pt) * wt;
+                let w_blk = jt_c * w_j_pt;
                 if let Some((_, existing)) =
                     out.w_tmp.iter_mut().find(|(ci, _)| *ci == o.camera_idx)
                 {
@@ -1435,38 +1560,57 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                     out.w_tmp.push((o.camera_idx, w_blk));
                 }
             }
-            for i in 0..3 {
-                vp[(i, i)] += inp.lambda * (vp[(i, i)].abs() + 1.0);
+            let vp_diag = [
+                vp[(0, 0)].abs() + 1.0,
+                vp[(1, 1)].abs() + 1.0,
+                vp[(2, 2)].abs() + 1.0,
+            ];
+            Self::eliminate_point_block(inp.layout, inp.lambda, local_i, vp, gp, vp_diag, out);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn eliminate_point_block(
+        layout: ReducedSchurLayout<'_>,
+        lambda: f64,
+        local_i: usize,
+        mut vp: FixedMatrix<f64, 3, 3>,
+        gp: FixedVector<f64, 3>,
+        vp_diag: [f64; 3],
+        out: &mut ChunkOutputs<'_>,
+    ) {
+        for (i, &di) in vp_diag.iter().enumerate() {
+            vp[(i, i)] += lambda * di;
+        }
+        let Some(vi) = vp.try_inverse() else {
+            out.pt_inv_gp[local_i] = (
+                FixedMatrix::<f64, 3, 3>::zeros(),
+                FixedVector::<f64, 3>::zeros(),
+                [0.0; 3],
+            );
+            return;
+        };
+        out.pt_inv_gp[local_i] = (vi, gp, vp_diag);
+        if out.w_tmp.is_empty() {
+            return;
+        }
+        let vig = vi * gp;
+        for (ii, &(ci, wi)) in out.w_tmp.iter().enumerate() {
+            let wi_vi = wi * vi;
+            let r_upd = wi * vig;
+            for a in 0..6 {
+                out.rhs[ci * 6 + a] -= r_upd[a];
             }
-            let Some(vi) = vp.try_inverse() else {
-                out.pt_inv_gp[local_i] = (
-                    FixedMatrix::<f64, 3, 3>::zeros(),
-                    FixedVector::<f64, 3>::zeros(),
-                );
-                continue;
-            };
-            out.pt_inv_gp[local_i] = (vi, gp);
-            if out.w_tmp.is_empty() {
-                continue;
-            }
-            let vig = vi * gp;
-            for (ii, &(ci, wi)) in out.w_tmp.iter().enumerate() {
-                let wi_vi = wi * vi;
-                let r_upd = wi * vig;
-                for a in 0..6 {
-                    out.rhs[ci * 6 + a] -= r_upd[a];
-                }
-                for &(cj, wj) in &out.w_tmp[ii..] {
-                    let s_blk = wi_vi * wj.transpose();
-                    if ci == cj {
-                        inp.layout.add_cam_block(out.vals, ci, cj, &s_blk, -1.0);
-                    } else {
-                        inp.layout.add_cam_pair_sym(out.vals, ci, cj, &s_blk, -1.0);
-                    }
+            for &(cj, wj) in &out.w_tmp[ii..] {
+                let s_blk = wi_vi * wj.transpose();
+                if ci == cj {
+                    layout.add_cam_block(out.vals, ci, cj, &s_blk, -1.0);
+                } else {
+                    layout.add_cam_pair_sym(out.vals, ci, cj, &s_blk, -1.0);
                 }
             }
         }
-        Ok(())
     }
 
     /// Optimize camera poses and 3-D point positions with per-camera intrinsics while holding
@@ -1497,7 +1641,9 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
             .ok_or(TheiaError::Numerical("initial BA projection failed"))?;
         let mut cur_rms = initial_rms_px;
         let mut lambda = 1e-3_f64;
+        let mut nu = 4.0_f64;
         let mut accepted = 0usize;
+        let mut solver_scratch = SolverScratch::default();
 
         let pt_csr = PointObsCsr::build(n_pts, obs)?;
         let mut reduced = ReducedSchur::new::<S>(n_cams, fixed_cameras, 0, &[], &pt_csr)?;
@@ -1521,7 +1667,7 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
         let mut cand_pts = points.to_vec();
         let loss = self.loss;
 
-        for _ in 0..self.max_iterations {
+        for lm_iter in 0..self.max_iterations {
             let poses_ref: &[CameraPose] = poses;
             let pts_ref: &[Vector3<f64>] = points;
 
@@ -1603,10 +1749,11 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
             );
 
             let Some(dc) = reduced
-                .solve(&self.solver, &rhs)
+                .solve(&self.solver, &rhs, lm_iter, &mut solver_scratch)
                 .filter(|v| v.iter().all(|x| x.is_finite()))
             else {
-                lambda = (lambda * 10.0).min(1e9);
+                lambda = (lambda * nu).min(1e9);
+                nu = (nu * 2.0).min(1e6);
                 continue;
             };
 
@@ -1637,7 +1784,7 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                         *dst = pw;
                         continue;
                     }
-                    let (vi, mut sum) = c.pt_inv_gp[local_i];
+                    let (vi, mut sum, _) = c.pt_inv_gp[local_i];
                     for o in slice {
                         if fixed_cameras[o.camera_idx] {
                             continue;
@@ -1650,18 +1797,20 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                         else {
                             continue;
                         };
-                        let r2 = (o.uv.x - proj.x).powi(2) + (o.uv.y - proj.y).powi(2);
-                        let wt = loss.weight(r2);
+                        let (_, [w00, w01, w11]) =
+                            loss.triggs_weight_2x2(o.uv.x - proj.x, o.uv.y - proj.y);
                         let off = o.camera_idx * 6;
                         let dw = Vector3::new(dc_ref[off], dc_ref[off + 1], dc_ref[off + 2]);
                         let dt = Vector3::new(dc_ref[off + 3], dc_ref[off + 4], dc_ref[off + 5]);
                         let dq = dw.cross(p_rot) + dt;
-                        let j_dc = FixedVector::new([
-                            jp[(0, 0)] * dq.x + jp[(0, 1)] * dq.y + jp[(0, 2)] * dq.z,
-                            jp[(1, 0)] * dq.x + jp[(1, 1)] * dq.y + jp[(1, 2)] * dq.z,
+                        let j_dc0 = jp[(0, 0)] * dq.x + jp[(0, 1)] * dq.y + jp[(0, 2)] * dq.z;
+                        let j_dc1 = jp[(1, 0)] * dq.x + jp[(1, 1)] * dq.y + jp[(1, 2)] * dq.z;
+                        let wjdc = FixedVector::new([
+                            w00 * j_dc0 + w01 * j_dc1,
+                            w01 * j_dc0 + w11 * j_dc1,
                         ]);
                         let j_pt = jp * pose.r;
-                        sum -= j_pt.transpose() * (j_dc * wt);
+                        sum -= j_pt.transpose() * wjdc;
                     }
                     let dp = vi * sum;
                     *dst = pw + Vector3::new(dp[0], dp[1], dp[2]);
@@ -1681,6 +1830,14 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 self.rms_and_cost_multi(cams, &cand_poses, &cand_pts, obs)
                 && new_cost < cur_cost
             {
+                let pred_red = Self::schur_predicted_reduction(
+                    &dc, &rhs, &u_diag, &chunks, points, &cand_pts, lambda,
+                );
+                let rho = if pred_red > 1e-18 {
+                    (cur_cost - new_cost) / pred_red
+                } else {
+                    1.0
+                };
                 let dp_sq: f64 = cand_pts
                     .iter()
                     .zip(points.iter())
@@ -1690,14 +1847,17 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 points.copy_from_slice(&cand_pts);
                 cur_cost = new_cost;
                 cur_rms = new_rms;
-                lambda = (lambda * 0.3).max(1e-10);
+                let factor = (1.0 - (2.0 * rho - 1.0).powi(3)).clamp(1.0 / 3.0, 2.0);
+                lambda = (lambda * factor).max(1e-10);
+                nu = 4.0;
                 accepted += 1;
                 let dc_sq: f64 = dc.iter().map(|v| v * v).sum();
                 if (dc_sq + dp_sq).sqrt() < 1e-8 {
                     break;
                 }
             } else {
-                lambda = (lambda * 5.0).min(1e9);
+                lambda = (lambda * nu).min(1e9);
+                nu = (nu * 2.0).min(1e6);
             }
         }
         Ok(BaReport {
@@ -1705,6 +1865,34 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
             final_rms_px: cur_rms,
             iterations: accepted,
         })
+    }
+
+    fn schur_predicted_reduction(
+        dc: &[f64],
+        rhs: &[f64],
+        u_diag: &[f64],
+        chunks: &[ChunkScratch],
+        points: &[Vector3<f64>],
+        cand_pts: &[Vector3<f64>],
+        lambda: f64,
+    ) -> f64 {
+        let mut pred = 0.0_f64;
+        for (i, &d) in dc.iter().enumerate() {
+            pred += d * (rhs[i] + lambda * (u_diag[i].abs() + 1.0) * d);
+        }
+        for c in chunks {
+            for (local_i, &(vi, gp, vp_diag)) in c.pt_inv_gp.iter().enumerate() {
+                let vig = vi * gp;
+                let p_idx = c.p_start + local_i;
+                let dp = cand_pts[p_idx] - points[p_idx];
+                pred += gp[0] * vig[0] + gp[1] * vig[1] + gp[2] * vig[2];
+                pred += lambda
+                    * (vp_diag[0] * dp.x * dp.x
+                        + vp_diag[1] * dp.y * dp.y
+                        + vp_diag[2] * dp.z * dp.z);
+            }
+        }
+        pred
     }
 
     #[inline]
@@ -1722,10 +1910,12 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
         let proj = inp.cam.project(q).ok_or("point behind camera")?;
         let (jp, jk_raw) = inp.cam.project_jacobian(q).ok_or("jacobian failed")?;
         let r = FixedVector::new([o.uv.x - proj.x, o.uv.y - proj.y]);
-        let wt = inp.loss.weight(r.norm_squared());
+        let (wt, [w00, w01, w11]) = inp.loss.triggs_weight_2x2(r[0], r[1]);
+        let w_mat = FixedMatrix::from_rows([[w00, w01], [w01, w11]]);
         let j_pt = jp * pose.r;
         let jt_p = j_pt.transpose();
-        pt_acc.0 += (jt_p * j_pt) * wt;
+        let w_j_pt = w_mat * j_pt;
+        pt_acc.0 += jt_p * w_j_pt;
         pt_acc.1 += jt_p * (r * wt);
 
         for a in 0..n_p {
@@ -1734,19 +1924,21 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
             }
             let ja0 = jk_raw[a];
             let ja1 = jk_raw[n_p + a];
+            let wja0 = w00 * ja0 + w01 * ja1;
+            let wja1 = w01 * ja0 + w11 * ja1;
             out.rhs[inp.intr_off + a] += (ja0 * r[0] + ja1 * r[1]) * wt;
             for b in a..n_p {
                 if !inp.optimize_param[b] {
                     continue;
                 }
-                let val = (ja0 * jk_raw[b] + ja1 * jk_raw[n_p + b]) * wt;
+                let val = wja0 * jk_raw[b] + wja1 * jk_raw[n_p + b];
                 if a == b {
                     out.u_diag[inp.intr_off + a] += val;
                 }
                 inp.layout.add_intr_sym(out.vals, inp.intr_off, a, b, val);
             }
             for col in 0..3 {
-                pt_acc.2[a * 3 + col] += (ja0 * j_pt[(0, col)] + ja1 * j_pt[(1, col)]) * wt;
+                pt_acc.2[a * 3 + col] += wja0 * j_pt[(0, col)] + wja1 * j_pt[(1, col)];
             }
         }
 
@@ -1762,7 +1954,8 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
             }
         }
         let jt_c = j_cam.transpose();
-        let u_blk = (jt_c * j_cam) * wt;
+        let w_j_cam = w_mat * j_cam;
+        let u_blk = jt_c * w_j_cam;
         let c_off = o.camera_idx * 6;
         for a in 0..6 {
             out.u_diag[c_off + a] += u_blk[(a, a)];
@@ -1770,11 +1963,13 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
         inp.layout
             .add_cam_block(out.vals, o.camera_idx, o.camera_idx, &u_blk, 1.0);
         for a in 0..6 {
+            let wc0 = w_j_cam[(0, a)];
+            let wc1 = w_j_cam[(1, a)];
             for b in 0..n_p {
                 if !inp.optimize_param[b] {
                     continue;
                 }
-                let val = (j_cam[(0, a)] * jk_raw[b] + j_cam[(1, a)] * jk_raw[n_p + b]) * wt;
+                let val = wc0 * jk_raw[b] + wc1 * jk_raw[n_p + b];
                 inp.layout
                     .add_cam_intr_sym(out.vals, o.camera_idx, a, inp.intr_off, b, val);
             }
@@ -1783,7 +1978,7 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
         for a in 0..6 {
             out.rhs[c_off + a] += gc_blk[a];
         }
-        let w_blk = (jt_c * j_pt) * wt;
+        let w_blk = jt_c * w_j_pt;
         if let Some((_, existing)) = out.w_tmp.iter_mut().find(|(ci, _)| *ci == o.camera_idx) {
             *existing += w_blk;
         } else {
@@ -1870,6 +2065,7 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 out.pt_inv_gp[local_i] = (
                     FixedMatrix::<f64, 3, 3>::zeros(),
                     FixedVector::<f64, 3>::zeros(),
+                    [0.0; 3],
                 );
                 continue;
             }
@@ -1884,17 +2080,23 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 Self::accumulate_shared_obs(inp, o, pw, &mut pt_acc, out)?;
             }
             let (mut vp, gp, wi_k) = pt_acc;
-            for i in 0..3 {
-                vp[(i, i)] += inp.lambda * (vp[(i, i)].abs() + 1.0);
+            let vp_diag = [
+                vp[(0, 0)].abs() + 1.0,
+                vp[(1, 1)].abs() + 1.0,
+                vp[(2, 2)].abs() + 1.0,
+            ];
+            for (i, &di) in vp_diag.iter().enumerate() {
+                vp[(i, i)] += inp.lambda * di;
             }
             let Some(vi) = vp.try_inverse() else {
                 out.pt_inv_gp[local_i] = (
                     FixedMatrix::<f64, 3, 3>::zeros(),
                     FixedVector::<f64, 3>::zeros(),
+                    [0.0; 3],
                 );
                 continue;
             };
-            out.pt_inv_gp[local_i] = (vi, gp);
+            out.pt_inv_gp[local_i] = (vi, gp, vp_diag);
             Self::eliminate_shared_point(inp, vi, vi * gp, &wi_k, out);
         }
         Ok(())
@@ -1958,10 +2160,12 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
             .ok_or(TheiaError::Numerical("initial BA projection failed"))?;
         let mut cur_rms = initial_rms_px;
         let mut lambda = 1e-3_f64;
+        let mut nu = 4.0_f64;
         let intr_off = n_cams
             .checked_mul(6)
             .ok_or(TheiaError::Numerical("BA system allocation overflow"))?;
         let mut accepted = 0usize;
+        let mut solver_scratch = SolverScratch::default();
 
         let pt_csr = PointObsCsr::build(n_pts, obs)?;
         let mut reduced =
@@ -1987,7 +2191,7 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
         let mut cand_params = [0.0_f64; 9];
         let loss = self.loss;
 
-        for _ in 0..self.max_iterations {
+        for lm_iter in 0..self.max_iterations {
             let poses_ref: &[CameraPose] = poses;
             let pts_ref: &[Vector3<f64>] = points;
             let cam_val = *cam;
@@ -2073,10 +2277,11 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
             );
 
             let Some(dc) = reduced
-                .solve(&self.solver, &rhs)
+                .solve(&self.solver, &rhs, lm_iter, &mut solver_scratch)
                 .filter(|v| v.iter().all(|x| x.is_finite()))
             else {
-                lambda = (lambda * 10.0).min(1e9);
+                lambda = (lambda * nu).min(1e9);
+                nu = (nu * 2.0).min(1e6);
                 continue;
             };
 
@@ -2089,7 +2294,8 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 };
             }
             let Ok(cand_cam) = cam.with_params(&cand_params[..n_p]) else {
-                lambda = (lambda * 10.0).min(1e9);
+                lambda = (lambda * nu).min(1e9);
+                nu = (nu * 2.0).min(1e6);
                 continue;
             };
 
@@ -2120,7 +2326,7 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                         *dst = pw;
                         continue;
                     }
-                    let (vi, mut sum) = c.pt_inv_gp[local_i];
+                    let (vi, mut sum, _) = c.pt_inv_gp[local_i];
                     for o in slice {
                         let pose = poses_ref[o.camera_idx];
                         let p_rot = pose.r * pw;
@@ -2130,8 +2336,8 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                         else {
                             continue;
                         };
-                        let r2 = (o.uv.x - proj.x).powi(2) + (o.uv.y - proj.y).powi(2);
-                        let wt = loss.weight(r2);
+                        let (_, [w00, w01, w11]) =
+                            loss.triggs_weight_2x2(o.uv.x - proj.x, o.uv.y - proj.y);
                         let (mut jdc0, mut jdc1) = (0.0_f64, 0.0_f64);
                         if !fixed_cameras[o.camera_idx] {
                             let off = o.camera_idx * 6;
@@ -2149,8 +2355,10 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                                 jdc1 += jk_raw[n_p + a] * dk;
                             }
                         }
+                        let wjdc =
+                            FixedVector::new([w00 * jdc0 + w01 * jdc1, w01 * jdc0 + w11 * jdc1]);
                         let j_pt = jp * pose.r;
-                        sum -= j_pt.transpose() * (FixedVector::new([jdc0, jdc1]) * wt);
+                        sum -= j_pt.transpose() * wjdc;
                     }
                     let dp = vi * sum;
                     *dst = pw + Vector3::new(dp[0], dp[1], dp[2]);
@@ -2170,6 +2378,14 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 self.rms_and_cost_shared(&cand_cam, &cand_poses, &cand_pts, obs)
                 && new_cost < cur_cost
             {
+                let pred_red = Self::schur_predicted_reduction(
+                    &dc, &rhs, &u_diag, &chunks, points, &cand_pts, lambda,
+                );
+                let rho = if pred_red > 1e-18 {
+                    (cur_cost - new_cost) / pred_red
+                } else {
+                    1.0
+                };
                 let dp_sq: f64 = cand_pts
                     .iter()
                     .zip(points.iter())
@@ -2180,14 +2396,17 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 points.copy_from_slice(&cand_pts);
                 cur_cost = new_cost;
                 cur_rms = new_rms;
-                lambda = (lambda * 0.3).max(1e-10);
+                let factor = (1.0 - (2.0 * rho - 1.0).powi(3)).clamp(1.0 / 3.0, 2.0);
+                lambda = (lambda * factor).max(1e-10);
+                nu = 4.0;
                 accepted += 1;
                 let dc_sq: f64 = dc.iter().map(|v| v * v).sum();
                 if (dc_sq + dp_sq).sqrt() < 1e-8 {
                     break;
                 }
             } else {
-                lambda = (lambda * 5.0).min(1e9);
+                lambda = (lambda * nu).min(1e9);
+                nu = (nu * 2.0).min(1e6);
             }
         }
         Ok(BaReport {

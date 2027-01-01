@@ -70,32 +70,34 @@ pub fn p3p_grunert(world: [Vector3<f64>; 3], rays: [Vector3<f64>; 3]) -> Vec<Cam
     for i in 0..4 {
         raw[i] -= 2.0 * cb * nd[i];
     }
-    let u_roots = if raw[4].abs() >= 1e-14 {
-        real_roots_poly_dk(&[
+    let (roots, n_roots) = if raw[4].abs() >= 1e-14 {
+        solve_quartic_real(&[
             raw[0] / raw[4],
             raw[1] / raw[4],
             raw[2] / raw[4],
             raw[3] / raw[4],
-            1.0,
         ])
     } else if raw[3].abs() >= 1e-14 {
-        real_roots_poly_dk(&[raw[0] / raw[3], raw[1] / raw[3], raw[2] / raw[3], 1.0])
+        let mut out_r = [0.0_f64; 4];
+        let (cr, n) = solve_cubic_real(raw[2] / raw[3], raw[1] / raw[3], raw[0] / raw[3]);
+        out_r[..n].copy_from_slice(&cr[..n]);
+        (out_r, n)
     } else if raw[2].abs() >= 1e-14 {
         let bq = raw[1] / raw[2];
         let cq = raw[0] / raw[2];
         let disc = bq * bq - 4.0 * cq;
         if disc >= 0.0 {
             let sd = disc.sqrt();
-            vec![0.5 * (-bq - sd), 0.5 * (-bq + sd)]
+            ([0.5 * (-bq - sd), 0.5 * (-bq + sd), 0.0, 0.0], 2)
         } else {
-            Vec::new()
+            ([0.0; 4], 0)
         }
     } else if raw[1].abs() >= 1e-14 {
-        vec![-raw[0] / raw[1]]
+        ([-raw[0] / raw[1], 0.0, 0.0, 0.0], 1)
     } else {
-        Vec::new()
+        ([0.0; 4], 0)
     };
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(4);
     let mut push_uv = |u: f64, v: f64| {
         if u <= 0.0 || v <= 0.0 || !u.is_finite() || !v.is_finite() {
             return;
@@ -111,11 +113,11 @@ pub fn p3p_grunert(world: [Vector3<f64>; 3], rays: [Vector3<f64>; 3]) -> Vec<Cam
             return;
         }
         let cam_pts = [u0 * s0, u1 * s1, u2 * s2];
-        if let Some(pose) = kabsch_rigid(&world, &cam_pts) {
+        if let Some(pose) = align_three_points_exact(world, cam_pts) {
             out.push(pose);
         }
     };
-    for u in u_roots {
+    for &u in &roots[..n_roots] {
         if u <= 0.0 || !u.is_finite() {
             continue;
         }
@@ -163,70 +165,269 @@ pub fn p3p_grunert(world: [Vector3<f64>; 3], rays: [Vector3<f64>; 3]) -> Vec<Cam
     out
 }
 
-fn real_roots_poly_dk(coeffs: &[f64]) -> Vec<f64> {
-    let deg = coeffs.len() - 1;
-    let lead = coeffs[deg];
-    if deg == 0 || !lead.is_finite() || lead == 0.0 {
-        return Vec::new();
+/// Closed-form zero-alloc rigid alignment mapping 3 non-collinear world points to camera points.
+#[inline]
+fn align_three_points_exact(
+    world: [Vector3<f64>; 3],
+    cam: [Vector3<f64>; 3],
+) -> Option<CameraPose> {
+    let dw1 = world[1] - world[0];
+    let n_w1 = dw1.norm();
+    if n_w1 < 1e-12 || !n_w1.is_finite() {
+        return None;
     }
-    let radius = 1.0
-        + coeffs[..deg]
-            .iter()
-            .map(|c| (c / lead).abs())
-            .fold(0.0_f64, f64::max);
-    let mut z: Vec<(f64, f64)> = (0..deg)
-        .map(|k| {
-            let ang = 0.4 + 2.0 * core::f64::consts::PI * (k as f64) / (deg as f64);
-            (radius * ang.cos(), radius * ang.sin())
-        })
-        .collect();
-    let eval = |zr: f64, zi: f64| -> (f64, f64) {
-        let mut ar = coeffs[deg];
-        let mut ai = 0.0;
-        for &c in coeffs[..deg].iter().rev() {
-            let nr = ar * zr - ai * zi + c;
-            let ni = ar * zi + ai * zr;
-            ar = nr;
-            ai = ni;
-        }
-        (ar, ai)
+    let ew1 = dw1 * (1.0 / n_w1);
+    let dw2 = world[2] - world[0];
+    let pw2 = dw2 - ew1 * dw2.dot(ew1);
+    let n_w2 = pw2.norm();
+    if n_w2 < 1e-12 || !n_w2.is_finite() {
+        return None;
+    }
+    let ew2 = pw2 * (1.0 / n_w2);
+    let ew3 = ew1.cross(ew2);
+
+    let dc1 = cam[1] - cam[0];
+    let n_c1 = dc1.norm();
+    if n_c1 < 1e-12 || !n_c1.is_finite() {
+        return None;
+    }
+    let ec1 = dc1 * (1.0 / n_c1);
+    let dc2 = cam[2] - cam[0];
+    let pc2 = dc2 - ec1 * dc2.dot(ec1);
+    let n_c2 = pc2.norm();
+    if n_c2 < 1e-12 || !n_c2.is_finite() {
+        return None;
+    }
+    let ec2 = pc2 * (1.0 / n_c2);
+    let ec3 = ec1.cross(ec2);
+
+    let bw_t = FixedMatrix::from_rows([
+        [ew1.x, ew1.y, ew1.z],
+        [ew2.x, ew2.y, ew2.z],
+        [ew3.x, ew3.y, ew3.z],
+    ]);
+    let bc = FixedMatrix::from_rows([
+        [ec1.x, ec2.x, ec3.x],
+        [ec1.y, ec2.y, ec3.y],
+        [ec1.z, ec2.z, ec3.z],
+    ]);
+    let r = bc * bw_t;
+    let cw = (world[0] + world[1] + world[2]) * (1.0 / 3.0);
+    let cc = (cam[0] + cam[1] + cam[2]) * (1.0 / 3.0);
+    let t = cc - r * cw;
+    (t.x.is_finite() && t.y.is_finite() && t.z.is_finite()).then_some(CameraPose::new(r, t))
+}
+
+/// Real roots of monic cubic `x³ + a x² + b x + c = 0` via Cardano/trigonometric formula.
+fn solve_cubic_real(a: f64, b: f64, c: f64) -> ([f64; 3], usize) {
+    let p = b - a * a / 3.0;
+    let q = (2.0 * a * a * a) / 27.0 - (a * b) / 3.0 + c;
+    let disc = 0.25 * q * q + (p * p * p) / 27.0;
+    let shift = -a / 3.0;
+    let mut roots = [0.0_f64; 3];
+    let disc_scale = (0.25 * q * q).max((p * p * p / 27.0).abs());
+    let disc_tol = disc_scale * 1e-14;
+    let n = if disc > disc_tol {
+        let sd = disc.sqrt();
+        let u = (-0.5 * q + sd).cbrt();
+        let v = (-0.5 * q - sd).cbrt();
+        roots[0] = u + v + shift;
+        1
+    } else if disc >= -disc_tol {
+        let u = (-0.5 * q).cbrt();
+        roots[0] = 2.0 * u + shift;
+        roots[1] = -u + shift;
+        2
+    } else {
+        let r = (-p / 3.0).max(0.0).sqrt();
+        let cos_arg = (-0.5 * q / (r * r * r).max(1e-30)).clamp(-1.0, 1.0);
+        let phi = cos_arg.acos() / 3.0;
+        let tau = 2.0 * core::f64::consts::FRAC_PI_3;
+        roots[0] = 2.0 * r * phi.cos() + shift;
+        roots[1] = 2.0 * r * (phi - tau).cos() + shift;
+        roots[2] = 2.0 * r * (phi - 2.0 * tau).cos() + shift;
+        3
     };
-    for _ in 0..80 {
-        let mut max_step = 0.0_f64;
-        for i in 0..deg {
-            let (pr, pi) = eval(z[i].0, z[i].1);
-            let mut dr = 1.0_f64;
-            let mut di = 0.0_f64;
-            for j in 0..deg {
-                if i == j {
-                    continue;
-                }
-                let xr = z[i].0 - z[j].0;
-                let xi = z[i].1 - z[j].1;
-                let nr = dr * xr - di * xi;
-                let ni = dr * xi + di * xr;
-                dr = nr;
-                di = ni;
-            }
-            let d2 = dr * dr + di * di;
-            if d2 < 1e-30 {
-                continue;
-            }
-            let sr = (pr * dr + pi * di) / d2;
-            let si = (pi * dr - pr * di) / d2;
-            z[i].0 -= sr;
-            z[i].1 -= si;
-            max_step = max_step.max((sr * sr + si * si).sqrt());
+    (roots, n)
+}
+
+#[inline]
+fn polish_quartic_root(coeffs: &[f64; 4], mut x: f64) -> f64 {
+    let [d, c, b, a] = *coeffs;
+    for _ in 0..8 {
+        let f = (((x + a) * x + b) * x + c) * x + d;
+        let df = ((4.0 * x + 3.0 * a) * x + 2.0 * b) * x + c;
+        let d2f = (12.0 * x + 6.0 * a) * x + 2.0 * b;
+        // Halley step with Newton fallback.
+        let denom = 2.0 * df * df - f * d2f;
+        let step = if denom.abs() > 1e-24 {
+            2.0 * f * df / denom
+        } else if df.abs() > 1e-18 {
+            f / df
+        } else {
+            break;
+        };
+        if !step.is_finite() {
+            break;
         }
-        if max_step < 1e-13 {
+        let cand = x - step;
+        let fc = (((cand + a) * cand + b) * cand + c) * cand + d;
+        if fc.abs() <= f.abs() {
+            x = cand;
+            if step.abs() <= 1e-14 * x.abs().max(1.0) {
+                break;
+            }
+        } else {
             break;
         }
     }
-    z.into_iter()
-        .filter_map(|(re, im)| {
-            (re.is_finite() && im.is_finite() && im.abs() < 1e-6 * re.abs().max(1.0)).then_some(re)
-        })
-        .collect()
+    x
+}
+
+fn solve_resolvent_root(p: f64, q: f64, r: f64) -> Option<f64> {
+    // Resolvent cubic: m³ - 0.5 p m² - r m + (0.5 p r - 0.125 q²) = 0
+    // Largest real root always guarantees 2m - p > 0.
+    let rc2 = -0.5 * p;
+    let rc1 = -r;
+    let rc0 = 0.5 * p * r - 0.125 * q * q;
+    let (m_roots, nm) = solve_cubic_real(rc2, rc1, rc0);
+    if nm == 0 {
+        return None;
+    }
+    let mut m = m_roots[..nm]
+        .iter()
+        .copied()
+        .filter(|&cand| 2.0 * cand - p >= -1e-12)
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !m.is_finite() {
+        m = m_roots[..nm]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+    }
+    let m_init = m;
+    for _ in 0..6 {
+        let fm = ((m + rc2) * m + rc1) * m + rc0;
+        let dfm = (3.0 * m + 2.0 * rc2) * m + rc1;
+        if dfm.abs() <= 1e-18 {
+            break;
+        }
+        let step = fm / dfm;
+        if !step.is_finite() {
+            break;
+        }
+        m -= step;
+        if step.abs() <= 1e-15 * m.abs().max(1.0) {
+            break;
+        }
+    }
+    if 2.0 * m - p < -1e-12 && 2.0 * m_init - p >= -1e-12 {
+        m = m_init;
+    }
+    Some(m)
+}
+
+/// Zero-alloc Ferrari depressed-quartic solver for monic `x⁴ + c[3] x³ + c[2] x² + c[1] x + c[0] = 0`
+/// with coefficient scale balancing, resolvent Newton polishing, and Halley/Newton root polishing.
+fn solve_quartic_real(coeffs: &[f64; 4]) -> ([f64; 4], usize) {
+    let [d0, c0, b0, a0] = *coeffs;
+    if !a0.is_finite() || !b0.is_finite() || !c0.is_finite() || !d0.is_finite() {
+        return ([0.0; 4], 0);
+    }
+    let scale = a0
+        .abs()
+        .max(b0.abs().sqrt())
+        .max(c0.abs().cbrt())
+        .max(d0.abs().powf(0.25))
+        .clamp(1e-6, 1e6);
+    let inv_s = 1.0 / scale;
+    let a = a0 * inv_s;
+    let b = b0 * inv_s * inv_s;
+    let c = c0 * inv_s * inv_s * inv_s;
+    let d = d0 * inv_s * inv_s * inv_s * inv_s;
+
+    let a2 = a * a;
+    let p = b - 0.375 * a2;
+    let q = c - 0.5 * a * b + 0.125 * a2 * a;
+    let r = d - 0.25 * a * c + 0.0625 * a2 * b - (3.0 / 256.0) * a2 * a2;
+    let shift = -0.25 * a;
+
+    let scaled_coeffs = [d, c, b, a];
+    let mut out = [0.0_f64; 4];
+    let mut count = 0usize;
+    let mut push = |raw_y: f64| {
+        if !raw_y.is_finite() {
+            return;
+        }
+        let y = polish_quartic_root(&scaled_coeffs, raw_y);
+        let raw_x = y * scale;
+        if !raw_x.is_finite() {
+            return;
+        }
+        let x = polish_quartic_root(coeffs, raw_x);
+        if x.is_finite()
+            && !out[..count]
+                .iter()
+                .any(|&prev| (prev - x).abs() < 1e-9 * x.abs().max(1.0))
+        {
+            let f = (((x + a0) * x + b0) * x + c0) * x + d0;
+            let f_scale = 1.0 + a0.abs() + b0.abs() + c0.abs() + d0.abs();
+            if f.abs() <= 1e-6 * f_scale * x.abs().max(1.0).powi(4) && count < 4 {
+                out[count] = x;
+                count += 1;
+            }
+        }
+    };
+
+    let solve_biquad = |out_push: &mut dyn FnMut(f64)| {
+        let disc = p * p - 4.0 * r;
+        if disc >= -1e-13 {
+            let sd = disc.max(0.0).sqrt();
+            for u in [0.5 * (-p - sd), 0.5 * (-p + sd)] {
+                if u >= -1e-13 {
+                    let su = u.max(0.0).sqrt();
+                    out_push(su + shift);
+                    out_push(-su + shift);
+                }
+            }
+        }
+    };
+
+    if q.abs() <= 1e-13 * (1.0 + p.abs() + r.abs()) {
+        solve_biquad(&mut push);
+        return (out, count);
+    }
+
+    let Some(m) = solve_resolvent_root(p, q, r) else {
+        solve_biquad(&mut push);
+        return (out, count);
+    };
+    let alpha_sq = 2.0 * m - p;
+    if !alpha_sq.is_finite() || alpha_sq < -1e-12 {
+        solve_biquad(&mut push);
+        return (out, count);
+    }
+    let alpha = alpha_sq.max(0.0).sqrt();
+    if alpha <= 1e-10 {
+        solve_biquad(&mut push);
+        return (out, count);
+    }
+    let beta = q / (2.0 * alpha);
+    let quad_disc_tol = -1e-5 * (alpha * alpha + 1.0);
+    // (t² + α t + (m - β)) (t² - α t + (m + β)) = 0
+    let d1 = alpha * alpha - 4.0 * (m - beta);
+    if d1 >= quad_disc_tol {
+        let s1 = d1.max(0.0).sqrt();
+        push(0.5 * (-alpha - s1) + shift);
+        push(0.5 * (-alpha + s1) + shift);
+    }
+    let d2 = alpha * alpha - 4.0 * (m + beta);
+    if d2 >= quad_disc_tol {
+        let s2 = d2.max(0.0).sqrt();
+        push(0.5 * (alpha - s2) + shift);
+        push(0.5 * (alpha + s2) + shift);
+    }
+    (out, count)
 }
 
 /// Refine a camera pose against `>= 4` 3D–2D correspondences with Huber-weighted Levenberg–Marquardt.
@@ -251,6 +452,7 @@ pub fn refine_pnp_lm<C: CameraModel<f64>>(
     let loss = HuberLoss { delta: huber_delta };
     let mut pose = init;
     let mut lambda = 1e-3_f64;
+    let mut nu = 2.0_f64;
     let eval_cost = |p: &CameraPose| -> Option<(f64, f64)> {
         let mut robust = 0.0_f64;
         let mut sq = 0.0_f64;
@@ -283,23 +485,32 @@ pub fn refine_pnp_lm<C: CameraModel<f64>>(
                     j[(row, col + 3)] = jp[(row, col)];
                 }
             }
-            let r = FixedVector::new([uv.x - proj.x, uv.y - proj.y]);
-            let wt = loss.weight(r.norm_squared());
+            let r0 = uv.x - proj.x;
+            let r1 = uv.y - proj.y;
+            let (wt, [w00, w01, w11]) = loss.triggs_weight_2x2(r0, r1);
+            let w_mat = FixedMatrix::from_rows([[w00, w01], [w01, w11]]);
             let jt = j.transpose();
-            h += (jt * j) * wt;
-            g += jt * (r * wt);
+            h += jt * (w_mat * j);
+            g += jt * FixedVector::new([r0 * wt, r1 * wt]);
         }
-        for i in 0..6 {
-            h[(i, i)] += lambda * (h[(i, i)].abs() + 1.0);
+        let mut diag_scale = [0.0_f64; 6];
+        for (i, d) in diag_scale.iter_mut().enumerate() {
+            *d = h[(i, i)].abs() + 1.0;
+            h[(i, i)] += lambda * *d;
         }
         let Some(dx) = h.solve_cholesky(&g) else {
-            lambda = (lambda * 10.0).min(1e8);
+            lambda = (lambda * nu).min(1e8);
+            nu = (nu * 2.0).min(1e6);
             continue;
         };
         if dx.norm() > 1e3 || !dx.norm().is_finite() {
-            lambda = (lambda * 10.0).min(1e8);
+            lambda = (lambda * nu).min(1e8);
+            nu = (nu * 2.0).min(1e6);
             continue;
         }
+        let pred_red: f64 = (0..6)
+            .map(|i| dx[i] * (g[i] + lambda * diag_scale[i] * dx[i]))
+            .sum();
         let cand = CameraPose::new(
             so3_exp(Vector3::new(dx[0], dx[1], dx[2])) * pose.r,
             pose.t + Vector3::new(dx[3], dx[4], dx[5]),
@@ -307,15 +518,23 @@ pub fn refine_pnp_lm<C: CameraModel<f64>>(
         if let Some((new_cost, new_rms)) = eval_cost(&cand)
             && new_cost < cur_cost
         {
+            let rho = if pred_red > 1e-18 {
+                (cur_cost - new_cost) / pred_red
+            } else {
+                1.0
+            };
             pose = cand;
             cur_cost = new_cost;
             cur_rms = new_rms;
-            lambda = (lambda * 0.3).max(1e-10);
+            let factor = (1.0 - (2.0 * rho - 1.0).powi(3)).max(1.0 / 3.0);
+            lambda = (lambda * factor).max(1e-10);
+            nu = 2.0;
             if dx.norm() < 1e-8 {
                 break;
             }
         } else {
-            lambda = (lambda * 5.0).min(1e8);
+            lambda = (lambda * nu).min(1e8);
+            nu = (nu * 2.0).min(1e6);
         }
     }
     Some((pose, cur_rms))
@@ -1566,9 +1785,10 @@ mod tests {
     }
 
     #[test]
-    fn durand_kerner_multiple_and_large_real_roots() {
+    fn ferrari_quartic_multiple_and_large_real_roots() {
         // (u - 1.5)^2 (u - 2.0)^2 = u^4 - 7 u^3 + 18.25 u^2 - 21 u + 9
-        let mult = real_roots_poly_dk(&[9.0, -21.0, 18.25, -7.0, 1.0]);
+        let (mult_arr, n_mult) = solve_quartic_real(&[9.0, -21.0, 18.25, -7.0]);
+        let mult = &mult_arr[..n_mult];
         assert!(mult.iter().all(|r| r.is_finite()), "non-finite: {mult:?}");
         assert!(
             mult.iter().any(|r| (r - 1.5).abs() < 1e-4)
@@ -1576,7 +1796,8 @@ mod tests {
             "missed double roots: {mult:?}"
         );
         // (u - 500)(u - 1)(u^2 + 1) = (u^2 - 501 u + 500)(u^2 + 1)
-        let large = real_roots_poly_dk(&[500.0, -501.0, 501.0, -501.0, 1.0]);
+        let (large_arr, n_large) = solve_quartic_real(&[500.0, -501.0, 501.0, -501.0]);
+        let large = &large_arr[..n_large];
         assert!(
             large.iter().any(|r| (r - 500.0).abs() < 1e-4)
                 && large.iter().any(|r| (r - 1.0).abs() < 1e-4),
@@ -1847,5 +2068,71 @@ mod tests {
         assert!(rms < 1e-3, "rms={rms}");
         assert!(pose.rotation_angle_rad(&gt) < 1e-4);
         assert!((pose.t - gt.t).norm() < 1e-4);
+    }
+
+    #[test]
+    fn p3p_ferrari_recovers_50_random_poses_and_refine_lm_handles_outliers() {
+        let mut rng = theia_core::DeterministicRng::new(0x9390_F388);
+        let cam = theia_core::Pinhole::try_new(720.0, 720.0, 320.0, 240.0).unwrap();
+        let mut recovered = 0usize;
+        for _ in 0..50 {
+            let gt = CameraPose::new(
+                so3_exp(Vector3::new(
+                    (rng.next_f64() - 0.5) * 0.9,
+                    (rng.next_f64() - 0.5) * 0.9,
+                    (rng.next_f64() - 0.5) * 0.9,
+                )),
+                Vector3::new(
+                    (rng.next_f64() - 0.5) * 1.5,
+                    (rng.next_f64() - 0.5) * 1.5,
+                    3.0 + rng.next_f64() * 3.0,
+                ),
+            );
+            let world = [
+                Vector3::new(-0.8, -0.6, 0.2),
+                Vector3::new(0.9, -0.5, -0.15),
+                Vector3::new(0.1, 0.85, 0.35),
+            ];
+            let rays = world.map(|w| gt.transform_point(w).normalize());
+            let sols = p3p_grunert(world, rays);
+            let best_ok = sols
+                .iter()
+                .any(|p| p.rotation_angle_rad(&gt) < 1e-5 && (p.t - gt.t).norm() < 1e-5);
+            if best_ok {
+                recovered += 1;
+            }
+        }
+        assert_eq!(recovered, 50, "expected 50/50 exact P3P Ferrari recoveries");
+
+        // Outlier-contaminated Huber-Triggs LM refinement.
+        let gt = CameraPose::new(
+            so3_exp(Vector3::new(0.12, -0.18, 0.05)),
+            Vector3::new(0.3, -0.2, 4.0),
+        );
+        let init = CameraPose::new(
+            so3_exp(Vector3::new(0.16, -0.14, 0.02)),
+            Vector3::new(0.45, -0.32, 4.25),
+        );
+        let mut world = Vec::new();
+        let mut pixels = Vec::new();
+        for ix in -2_i32..=2 {
+            for iy in -2_i32..=2 {
+                let z = 0.2 * f64::from((ix + iy).abs());
+                let w = Vector3::new(f64::from(ix) * 0.4, f64::from(iy) * 0.35, z);
+                let p = cam.project(gt.transform_point(w)).unwrap();
+                world.push(w);
+                pixels.push(Vector2::new(p.x, p.y));
+            }
+        }
+        for i in (0..world.len()).step_by(6) {
+            pixels[i] = Vector2::new(pixels[i].x + 25.0, pixels[i].y - 18.0);
+        }
+        let (est, _rms) = refine_pnp_lm(&cam, &world, &pixels, init, 2.0, 25).unwrap();
+        assert!(
+            est.rotation_angle_rad(&gt) < 0.01 && (est.t - gt.t).norm() < 0.04,
+            "rot={} t={}",
+            est.rotation_angle_rad(&gt),
+            (est.t - gt.t).norm()
+        );
     }
 }

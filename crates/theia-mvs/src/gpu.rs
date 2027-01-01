@@ -8,8 +8,8 @@
 
 use crate::depth_filter::{DepthFilterConfig, DepthView, filter_depth_maps};
 use crate::patchmatch::{
-    PatchMatchConfig, PatchMatchResult, PatchMatchWorkspace, SourceView,
-    patchmatch_mvs_with_workspace,
+    GeometricConsistencyPass, PatchMatchConfig, PatchMatchResult, PatchMatchWorkspace, SourceView,
+    patchmatch_mvs_geometric_with_workspace, patchmatch_mvs_with_workspace,
 };
 use core::num::NonZeroU64;
 use eunomia::{Pod, Zeroable};
@@ -152,6 +152,8 @@ struct PatchMatchUniforms {
     depth_cfg: [f32; 4],
     /// `[inv_bilateral_gamma, min_patch_std, 0.0, 0.0]`
     bilateral_cfg: [f32; 4],
+    /// `[gc_weight, gc_max_reproj, has_init, 0.0]`
+    gc_cfg: [f32; 4],
 }
 
 #[repr(C)]
@@ -172,8 +174,8 @@ struct DepthFilterUniforms {
     thresholds: [f32; 4],
 }
 
-/// Shared WGSL camera parameter struct and 5-model projective warp (`project_cam`).
-const WGSL_COMMON_CAMERA: &str = r"
+/// Shared WGSL camera parameter struct and lean 5-model projective warp (`project_cam`).
+const WGSL_COMMON_PROJECT: &str = r"
 struct GpuCameraParams {
     intrinsics: vec4<f32>,
     dist0: vec4<f32>,
@@ -240,9 +242,200 @@ fn project_cam(cam: GpuCameraParams, p: vec3<f32>) -> vec3<f32> {
 }
 ";
 
-/// Shared WGSL structs, PRNG, bilinear sampler, and multi-view shifted-data ZNCC evaluator for
-/// both `pm_init` and `pm_step` (single shader module with two entry points).
-const WGSL_PATCHMATCH_BODY: &str = r"
+/// Shared WGSL 5-model inverse projection (`unproject_cam_z1`), compiled only into
+/// `depth_filter` and the lazy Pass-2 geometric-consistency `PatchMatch` pipeline.
+const WGSL_COMMON_UNPROJECT: &str = r"
+fn unproject_cam_z1(cam: GpuCameraParams, u: f32, v: f32) -> vec4<f32> {
+    let fx = cam.intrinsics.x;
+    let fy = cam.intrinsics.y;
+    let cx = cam.intrinsics.z;
+    let cy = cam.intrinsics.w;
+    let kind = cam.kind_pad.x;
+    let xd = (u - cx) / fx;
+    let yd = (v - cy) / fy;
+    if (kind == 0u) {
+        return vec4<f32>(xd, yd, 1.0, 1.0);
+    }
+    if (kind == 1u) {
+        let k1 = cam.dist0.x;
+        let rd = sqrt(xd * xd + yd * yd);
+        if (rd <= 1e-7 || abs(k1) <= 1e-7) {
+            return vec4<f32>(xd, yd, 1.0, 1.0);
+        }
+        var r_upper = 1e6;
+        if (k1 < 0.0) {
+            r_upper = sqrt(1.0 / (-3.0 * k1)) * 0.999;
+            let rd_max = r_upper * (1.0 + k1 * r_upper * r_upper);
+            if (rd > rd_max + 1e-5) {
+                return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            }
+        }
+        var r = min(rd, r_upper * 0.95);
+        for (var it = 0u; it < 16u; it = it + 1u) {
+            let r2 = r * r;
+            let f = r * (1.0 + k1 * r2) - rd;
+            if (abs(f) <= 1e-5 * (1.0 + rd)) {
+                break;
+            }
+            let df = 1.0 + 3.0 * k1 * r2;
+            if (df <= 1e-6) {
+                return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            }
+            let step = f / df;
+            var alpha = 1.0;
+            let f_abs = abs(f);
+            var improved = false;
+            for (var bt = 0u; bt < 8u; bt = bt + 1u) {
+                let cand = clamp(r - alpha * step, 0.0, r_upper);
+                let cf = abs(cand * (1.0 + k1 * cand * cand) - rd);
+                if (cf < f_abs) {
+                    r = cand;
+                    improved = true;
+                    break;
+                }
+                alpha = alpha * 0.5;
+            }
+            if (!improved) {
+                break;
+            }
+        }
+        let res = abs(r * (1.0 + k1 * r * r) - rd);
+        if (!(res <= 1e-4 * (1.0 + rd))) {
+            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        }
+        let s = r / rd;
+        return vec4<f32>(xd * s, yd * s, 1.0, 1.0);
+    }
+    if (kind == 2u) {
+        var xu = xd;
+        var yu = yd;
+        let k1 = cam.dist0.x;
+        let k2 = cam.dist0.y;
+        let p1 = cam.dist0.z;
+        let p2 = cam.dist0.w;
+        let k3 = cam.dist1.x;
+        let rd_norm = sqrt(xd * xd + yd * yd);
+        for (var it = 0u; it < 16u; it = it + 1u) {
+            let r2 = xu * xu + yu * yu;
+            let r4 = r2 * r2;
+            let r6 = r4 * r2;
+            let rad = 1.0 + k1 * r2 + k2 * r4 + k3 * r6;
+            let fxv = xu * rad + 2.0 * p1 * xu * yu + p2 * (r2 + 2.0 * xu * xu) - xd;
+            let fyv = yu * rad + p1 * (r2 + 2.0 * yu * yu) + 2.0 * p2 * xu * yu - yd;
+            let err2 = fxv * fxv + fyv * fyv;
+            if (err2 <= 1e-10) {
+                break;
+            }
+            let drad = 2.0 * k1 + 4.0 * k2 * r2 + 6.0 * k3 * r4;
+            let j00 = rad + xu * xu * drad + 2.0 * p1 * yu + 6.0 * p2 * xu;
+            let j01 = xu * yu * drad + 2.0 * p1 * xu + 2.0 * p2 * yu;
+            let j10 = j01;
+            let j11 = rad + yu * yu * drad + 6.0 * p1 * yu + 2.0 * p2 * xu;
+            let det = j00 * j11 - j01 * j10;
+            if (abs(det) < 1e-9) {
+                return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            }
+            let dx = (j11 * fxv - j01 * fyv) / det;
+            let dy = (-j10 * fxv + j00 * fyv) / det;
+            var alpha = 1.0;
+            var improved = false;
+            for (var bt = 0u; bt < 8u; bt = bt + 1u) {
+                let nx = xu - alpha * dx;
+                let ny = yu - alpha * dy;
+                let nr2 = nx * nx + ny * ny;
+                let nr4 = nr2 * nr2;
+                let nr6 = nr4 * nr2;
+                let nrad = 1.0 + k1 * nr2 + k2 * nr4 + k3 * nr6;
+                let nfx = nx * nrad + 2.0 * p1 * nx * ny + p2 * (nr2 + 2.0 * nx * nx) - xd;
+                let nfy = ny * nrad + p1 * (nr2 + 2.0 * ny * ny) + 2.0 * p2 * nx * ny - yd;
+                if (nfx * nfx + nfy * nfy < err2) {
+                    xu = nx;
+                    yu = ny;
+                    improved = true;
+                    break;
+                }
+                alpha = alpha * 0.5;
+            }
+            if (!improved) {
+                break;
+            }
+        }
+        let r2 = xu * xu + yu * yu;
+        let r4 = r2 * r2;
+        let r6 = r4 * r2;
+        let rad = 1.0 + k1 * r2 + k2 * r4 + k3 * r6;
+        let fxv = xu * rad + 2.0 * p1 * xu * yu + p2 * (r2 + 2.0 * xu * xu) - xd;
+        let fyv = yu * rad + p1 * (r2 + 2.0 * yu * yu) + 2.0 * p2 * xu * yu - yd;
+        let res = sqrt(fxv * fxv + fyv * fyv);
+        if (!(res <= 1e-4 * (1.0 + rd_norm))) {
+            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        }
+        return vec4<f32>(xu, yu, 1.0, 1.0);
+    }
+    if (kind == 3u) {
+        let rd = sqrt(xd * xd + yd * yd);
+        if (rd <= 1e-7) {
+            return vec4<f32>(0.0, 0.0, 1.0, 1.0);
+        }
+        var th = min(rd, 1.5);
+        for (var it = 0u; it < 16u; it = it + 1u) {
+            let t2 = th * th;
+            let t4 = t2 * t2;
+            let t6 = t4 * t2;
+            let t8 = t4 * t4;
+            let f = th * (1.0 + cam.dist0.x * t2 + cam.dist0.y * t4 + cam.dist1.x * t6 + cam.dist1.y * t8) - rd;
+            if (abs(f) <= 1e-5 * (1.0 + rd)) {
+                break;
+            }
+            let df = 1.0 + 3.0 * cam.dist0.x * t2 + 5.0 * cam.dist0.y * t4 + 7.0 * cam.dist1.x * t6 + 9.0 * cam.dist1.y * t8;
+            if (abs(df) < 1e-6) {
+                return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            }
+            let step = f / df;
+            var alpha = 1.0;
+            let f_abs = abs(f);
+            var improved = false;
+            for (var bt = 0u; bt < 8u; bt = bt + 1u) {
+                let cand = clamp(th - alpha * step, 0.0, 1.568);
+                let ct2 = cand * cand;
+                let ct4 = ct2 * ct2;
+                let ct6 = ct4 * ct2;
+                let ct8 = ct4 * ct4;
+                let cf = abs(cand * (1.0 + cam.dist0.x * ct2 + cam.dist0.y * ct4 + cam.dist1.x * ct6 + cam.dist1.y * ct8) - rd);
+                if (cf < f_abs) {
+                    th = cand;
+                    improved = true;
+                    break;
+                }
+                alpha = alpha * 0.5;
+            }
+            if (!improved) {
+                break;
+            }
+        }
+        let t2 = th * th;
+        let t4 = t2 * t2;
+        let t6 = t4 * t2;
+        let t8 = t4 * t4;
+        let td = th * (1.0 + cam.dist0.x * t2 + cam.dist0.y * t4 + cam.dist1.x * t6 + cam.dist1.y * t8);
+        if (!(th < 1.568 && abs(td - rd) <= 1e-4 * (1.0 + rd))) {
+            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        }
+        let s = tan(th) / rd;
+        return vec4<f32>(xd * s, yd * s, 1.0, 1.0);
+    }
+    let rd2 = xd * xd + yd * yd;
+    let denom = 1.0 + cam.dist0.x * rd2;
+    if (denom <= 1e-6) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    return vec4<f32>(xd / denom, yd / denom, 1.0, 1.0);
+}
+";
+
+/// Shared WGSL structs, bindings `0..=6`, PRNG, bilinear sampler, and shifted-data ZNCC evaluator
+/// for both Pass-1 photometric and Pass-2 geometric-consistency `PatchMatch` shaders.
+const WGSL_PATCHMATCH_COMMON: &str = r"
 struct GpuSourceMeta {
     rel_r_row0_tx: vec4<f32>,
     rel_r_row1_ty: vec4<f32>,
@@ -261,6 +454,7 @@ struct PatchMatchUniforms {
     phase_seed: vec4<u32>,
     depth_cfg: vec4<f32>,
     bilateral_cfg: vec4<f32>,
+    gc_cfg: vec4<f32>,
 };
 
 @group(0) @binding(0) var<storage, read> ref_img: array<u32>;
@@ -424,7 +618,102 @@ fn eval_zncc_single(
     }
     return vec2<f32>(clamp(cov / denom, -1.0, 1.0), 1.0);
 }
+";
 
+/// Lean Pass-1 photometric score evaluator (zero `src_depths` binding, zero `unproject_cam_z1`).
+const WGSL_PM_SCORE_PHOTO: &str = r"
+fn eval_source_score(
+    src_idx: u32,
+    cx: u32,
+    cy: u32,
+    z: f32,
+    ray0: vec3<f32>,
+    d_plane: f32,
+    normal: vec3<f32>
+) -> vec2<f32> {
+    return eval_zncc_single(src_idx, i32(cx), i32(cy), d_plane, normal);
+}
+";
+
+/// Pass-2 COLMAP geometric-consistency score evaluator using host-precomputed exact `f64`
+/// back-projection lookup (`@binding(7)` `src_back_uvs`, zero `unproject_cam_z1` in shader).
+const WGSL_PM_SCORE_GC: &str = r"
+@group(0) @binding(7) var<storage, read> src_back_uvs: array<vec2<f32>>;
+
+fn sample_src_back_uv(off: u32, w: u32, h: u32, x: f32, y: f32) -> vec3<f32> {
+    if (off == 0xFFFFFFFFu || w == 0u || h == 0u || !(x >= 0.0 && y >= 0.0)) {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+    let wf = f32(w - 1u);
+    let hf = f32(h - 1u);
+    if (x > wf || y > hf) {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+    let x0 = u32(floor(x));
+    let y0 = u32(floor(y));
+    let x1 = min(x0 + 1u, w - 1u);
+    let y1 = min(y0 + 1u, h - 1u);
+    let p00 = src_back_uvs[off + y0 * w + x0];
+    let p10 = src_back_uvs[off + y0 * w + x1];
+    let p01 = src_back_uvs[off + y1 * w + x0];
+    let p11 = src_back_uvs[off + y1 * w + x1];
+    if (p00.x > -1e8 && p10.x > -1e8 && p01.x > -1e8 && p11.x > -1e8) {
+        let fx = x - f32(x0);
+        let fy = y - f32(y0);
+        let top = p00 * (1.0 - fx) + p10 * fx;
+        let bot = p01 * (1.0 - fx) + p11 * fx;
+        let uv = top * (1.0 - fy) + bot * fy;
+        return vec3<f32>(uv.x, uv.y, 1.0);
+    }
+    let nx = u32(clamp(round(x), 0.0, wf));
+    let ny = u32(clamp(round(y), 0.0, hf));
+    let pn = src_back_uvs[off + ny * w + nx];
+    if (pn.x > -1e8) {
+        return vec3<f32>(pn.x, pn.y, 1.0);
+    }
+    return vec3<f32>(0.0, 0.0, 0.0);
+}
+
+fn eval_source_score(
+    src_idx: u32,
+    cx: u32,
+    cy: u32,
+    z: f32,
+    ray0: vec3<f32>,
+    d_plane: f32,
+    normal: vec3<f32>
+) -> vec2<f32> {
+    let photo = eval_zncc_single(src_idx, i32(cx), i32(cy), d_plane, normal);
+    if (photo.y < 0.5) {
+        return photo;
+    }
+    let gc_w = params.gc_cfg.x;
+    if (!(gc_w > 0.0)) {
+        return photo;
+    }
+    let max_reproj = params.gc_cfg.y;
+    let sv = src_views[src_idx];
+    let p_ref = ray0 * z;
+    let p_src = vec3<f32>(
+        dot(sv.rel_r_row0_tx.xyz, p_ref) + sv.rel_r_row0_tx.w,
+        dot(sv.rel_r_row1_ty.xyz, p_ref) + sv.rel_r_row1_ty.w,
+        dot(sv.rel_r_row2_tz.xyz, p_ref) + sv.rel_r_row2_tz.w
+    );
+    var err = max_reproj;
+    let uv_s = project_cam(params.cam, p_src);
+    if (uv_s.z > 0.5) {
+        let uv_b = sample_src_back_uv(sv.dims_off.w, sv.dims_off.x, sv.dims_off.y, uv_s.x, uv_s.y);
+        if (uv_b.z > 0.5) {
+            let diff = uv_b.xy - vec2<f32>(f32(cx), f32(cy));
+            err = min(length(diff), max_reproj);
+        }
+    }
+    return vec2<f32>(photo.x - gc_w * err, 1.0);
+}
+";
+
+/// Shared `PatchMatch` multi-view aggregation and `pm_init`/`pm_step` entry points.
+const WGSL_PATCHMATCH_KERNELS: &str = r"
 fn eval_zncc_multiview(cx: u32, cy: u32, z: f32, normal: vec3<f32>) -> vec2<f32> {
     if (!(z > 1e-5)) {
         return vec2<f32>(0.0, 0.0);
@@ -437,12 +726,12 @@ fn eval_zncc_multiview(cx: u32, cy: u32, z: f32, normal: vec3<f32>) -> vec2<f32>
     let d_plane = z * denom0;
     let n_src = params.dims_cfg.z;
     if (n_src == 1u) {
-        return eval_zncc_single(0u, i32(cx), i32(cy), d_plane, normal);
+        return eval_source_score(0u, cx, cy, z, ray0, d_plane, normal);
     }
     var scores: array<f32, 16>;
     var len = 0u;
     for (var si = 0u; si < n_src; si = si + 1u) {
-        let sc = eval_zncc_single(si, i32(cx), i32(cy), d_plane, normal);
+        let sc = eval_source_score(si, cx, cy, z, ray0, d_plane, normal);
         if (sc.y > 0.5) {
             // Insertion sort descending so top-half aggregation is exact.
             var pos = len;
@@ -480,7 +769,21 @@ fn pm_init(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let min_d = params.depth_cfg.x;
-    let span = params.depth_cfg.y - min_d;
+    let max_d = params.depth_cfg.y;
+    let span = max_d - min_d;
+    if (params.gc_cfg.z > 0.5) {
+        let init_st = state_in[idx];
+        let zi = init_st.depth_score.x;
+        let ni = init_st.normal_pad.xyz;
+        let n_len = length(ni);
+        if (init_st.depth_score.y > -1.5 && zi >= min_d && zi <= max_d && n_len > 1e-5) {
+            let nu = ni / n_len;
+            let sc = eval_zncc_multiview(gid.x, gid.y, zi, nu);
+            if (sc.y > 0.5) {
+                best = GpuPlaneState(vec4<f32>(zi, sc.x, 0.0, 0.0), vec4<f32>(nu, 0.0));
+            }
+        }
+    }
     var rng = pixel_rng_seed(gid.x, gid.y, 0u, params.phase_seed.z, params.phase_seed.w);
     for (var k = 0u; k < 3u; k = k + 1u) {
         let z = min_d + pcg_next(&rng) * span;
@@ -592,6 +895,22 @@ fn pm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 ";
 
+fn pm_photo_wgsl() -> String {
+    format!(
+        "{WGSL_COMMON_PROJECT}\n{WGSL_PATCHMATCH_COMMON}\n{WGSL_PM_SCORE_PHOTO}\n{WGSL_PATCHMATCH_KERNELS}"
+    )
+}
+
+fn pm_gc_wgsl() -> String {
+    format!(
+        "{WGSL_COMMON_PROJECT}\n{WGSL_PATCHMATCH_COMMON}\n{WGSL_PM_SCORE_GC}\n{WGSL_PATCHMATCH_KERNELS}"
+    )
+}
+
+fn depth_filter_wgsl() -> String {
+    format!("{WGSL_COMMON_PROJECT}\n{WGSL_COMMON_UNPROJECT}\n{WGSL_DEPTH_FILTER_BODY}")
+}
+
 const WGSL_DEPTH_FILTER_BODY: &str = r"
 struct GpuDepthViewMeta {
     cam: GpuCameraParams,
@@ -612,198 +931,6 @@ struct DepthFilterUniforms {
 @group(0) @binding(2) var<storage, read> view_metas: array<GpuDepthViewMeta>;
 @group(0) @binding(3) var<storage, read_write> out_all_depths: array<f32>;
 @group(0) @binding(4) var<uniform> params: DepthFilterUniforms;
-
-fn unproject_cam_z1(cam: GpuCameraParams, u: f32, v: f32) -> vec4<f32> {
-    let fx = cam.intrinsics.x;
-    let fy = cam.intrinsics.y;
-    let cx = cam.intrinsics.z;
-    let cy = cam.intrinsics.w;
-    let kind = cam.kind_pad.x;
-    let xd = (u - cx) / fx;
-    let yd = (v - cy) / fy;
-    if (kind == 0u) {
-        return vec4<f32>(xd, yd, 1.0, 1.0);
-    }
-    if (kind == 1u) {
-        // SimpleRadial: damped Newton-Raphson with strict residual & monotonicity check.
-        let k1 = cam.dist0.x;
-        let rd = sqrt(xd * xd + yd * yd);
-        if (rd <= 1e-7 || abs(k1) <= 1e-7) {
-            return vec4<f32>(xd, yd, 1.0, 1.0);
-        }
-        var r_upper = 1e6;
-        if (k1 < 0.0) {
-            // Maximum invertible undistorted radius before radial folding: 1 / sqrt(-3 * k1).
-            r_upper = sqrt(1.0 / (-3.0 * k1)) * 0.999;
-            let rd_max = r_upper * (1.0 + k1 * r_upper * r_upper);
-            if (rd > rd_max + 1e-5) {
-                return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-            }
-        }
-        var r = min(rd, r_upper * 0.95);
-        for (var it = 0u; it < 16u; it = it + 1u) {
-            let r2 = r * r;
-            let f = r * (1.0 + k1 * r2) - rd;
-            if (abs(f) <= 1e-5 * (1.0 + rd)) {
-                break;
-            }
-            let df = 1.0 + 3.0 * k1 * r2;
-            if (df <= 1e-6) {
-                return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-            }
-            let step = f / df;
-            var alpha = 1.0;
-            let f_abs = abs(f);
-            var improved = false;
-            for (var bt = 0u; bt < 8u; bt = bt + 1u) {
-                let cand = clamp(r - alpha * step, 0.0, r_upper);
-                let cf = abs(cand * (1.0 + k1 * cand * cand) - rd);
-                if (cf < f_abs) {
-                    r = cand;
-                    improved = true;
-                    break;
-                }
-                alpha = alpha * 0.5;
-            }
-            if (!improved) {
-                break;
-            }
-        }
-        let res = abs(r * (1.0 + k1 * r * r) - rd);
-        if (!(res <= 1e-4 * (1.0 + rd))) {
-            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        }
-        let s = r / rd;
-        return vec4<f32>(xd * s, yd * s, 1.0, 1.0);
-    }
-    if (kind == 2u) {
-        // Brown-Conrady: damped 2-D Newton-Raphson with backtracking and residual validation.
-        var xu = xd;
-        var yu = yd;
-        let k1 = cam.dist0.x;
-        let k2 = cam.dist0.y;
-        let p1 = cam.dist0.z;
-        let p2 = cam.dist0.w;
-        let k3 = cam.dist1.x;
-        let rd_norm = sqrt(xd * xd + yd * yd);
-        for (var it = 0u; it < 16u; it = it + 1u) {
-            let r2 = xu * xu + yu * yu;
-            let r4 = r2 * r2;
-            let r6 = r4 * r2;
-            let rad = 1.0 + k1 * r2 + k2 * r4 + k3 * r6;
-            let fxv = xu * rad + 2.0 * p1 * xu * yu + p2 * (r2 + 2.0 * xu * xu) - xd;
-            let fyv = yu * rad + p1 * (r2 + 2.0 * yu * yu) + 2.0 * p2 * xu * yu - yd;
-            let err2 = fxv * fxv + fyv * fyv;
-            if (err2 <= 1e-10) {
-                break;
-            }
-            let drad = 2.0 * k1 + 4.0 * k2 * r2 + 6.0 * k3 * r4;
-            let j00 = rad + xu * xu * drad + 2.0 * p1 * yu + 6.0 * p2 * xu;
-            let j01 = xu * yu * drad + 2.0 * p1 * xu + 2.0 * p2 * yu;
-            let j10 = j01;
-            let j11 = rad + yu * yu * drad + 6.0 * p1 * yu + 2.0 * p2 * xu;
-            let det = j00 * j11 - j01 * j10;
-            if (abs(det) < 1e-9) {
-                return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-            }
-            let dx = (j11 * fxv - j01 * fyv) / det;
-            let dy = (-j10 * fxv + j00 * fyv) / det;
-            var alpha = 1.0;
-            var improved = false;
-            for (var bt = 0u; bt < 8u; bt = bt + 1u) {
-                let nx = xu - alpha * dx;
-                let ny = yu - alpha * dy;
-                let nr2 = nx * nx + ny * ny;
-                let nr4 = nr2 * nr2;
-                let nr6 = nr4 * nr2;
-                let nrad = 1.0 + k1 * nr2 + k2 * nr4 + k3 * nr6;
-                let nfx = nx * nrad + 2.0 * p1 * nx * ny + p2 * (nr2 + 2.0 * nx * nx) - xd;
-                let nfy = ny * nrad + p1 * (nr2 + 2.0 * ny * ny) + 2.0 * p2 * nx * ny - yd;
-                if (nfx * nfx + nfy * nfy < err2) {
-                    xu = nx;
-                    yu = ny;
-                    improved = true;
-                    break;
-                }
-                alpha = alpha * 0.5;
-            }
-            if (!improved) {
-                break;
-            }
-        }
-        let r2 = xu * xu + yu * yu;
-        let r4 = r2 * r2;
-        let r6 = r4 * r2;
-        let rad = 1.0 + k1 * r2 + k2 * r4 + k3 * r6;
-        let fxv = xu * rad + 2.0 * p1 * xu * yu + p2 * (r2 + 2.0 * xu * xu) - xd;
-        let fyv = yu * rad + p1 * (r2 + 2.0 * yu * yu) + 2.0 * p2 * xu * yu - yd;
-        let res = sqrt(fxv * fxv + fyv * fyv);
-        if (!(res <= 1e-4 * (1.0 + rd_norm))) {
-            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        }
-        return vec4<f32>(xu, yu, 1.0, 1.0);
-    }
-    if (kind == 3u) {
-        // Kannala-Brandt fisheye: damped Newton-Raphson with residual & front-hemisphere check.
-        let rd = sqrt(xd * xd + yd * yd);
-        if (rd <= 1e-7) {
-            return vec4<f32>(0.0, 0.0, 1.0, 1.0);
-        }
-        var th = min(rd, 1.5);
-        for (var it = 0u; it < 16u; it = it + 1u) {
-            let t2 = th * th;
-            let t4 = t2 * t2;
-            let t6 = t4 * t2;
-            let t8 = t4 * t4;
-            let f = th * (1.0 + cam.dist0.x * t2 + cam.dist0.y * t4 + cam.dist1.x * t6 + cam.dist1.y * t8) - rd;
-            if (abs(f) <= 1e-5 * (1.0 + rd)) {
-                break;
-            }
-            let df = 1.0 + 3.0 * cam.dist0.x * t2 + 5.0 * cam.dist0.y * t4 + 7.0 * cam.dist1.x * t6 + 9.0 * cam.dist1.y * t8;
-            if (abs(df) < 1e-6) {
-                return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-            }
-            let step = f / df;
-            var alpha = 1.0;
-            let f_abs = abs(f);
-            var improved = false;
-            for (var bt = 0u; bt < 8u; bt = bt + 1u) {
-                let cand = clamp(th - alpha * step, 0.0, 1.568);
-                let ct2 = cand * cand;
-                let ct4 = ct2 * ct2;
-                let ct6 = ct4 * ct2;
-                let ct8 = ct4 * ct4;
-                let cf = abs(cand * (1.0 + cam.dist0.x * ct2 + cam.dist0.y * ct4 + cam.dist1.x * ct6 + cam.dist1.y * ct8) - rd);
-                if (cf < f_abs) {
-                    th = cand;
-                    improved = true;
-                    break;
-                }
-                alpha = alpha * 0.5;
-            }
-            if (!improved) {
-                break;
-            }
-        }
-        let t2 = th * th;
-        let t4 = t2 * t2;
-        let t6 = t4 * t2;
-        let t8 = t4 * t4;
-        let td = th * (1.0 + cam.dist0.x * t2 + cam.dist0.y * t4 + cam.dist1.x * t6 + cam.dist1.y * t8);
-        if (!(th < 1.568 && abs(td - rd) <= 1e-4 * (1.0 + rd))) {
-            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        }
-        let s = tan(th) / rd;
-        return vec4<f32>(xd * s, yd * s, 1.0, 1.0);
-    }
-    // Division model (kind == 4u)
-    let rd2 = xd * xd + yd * yd;
-    let denom = 1.0 + cam.dist0.x * rd2;
-    if (denom <= 1e-6) {
-        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    }
-    return vec4<f32>(xd / denom, yd / denom, 1.0, 1.0);
-}
 
 fn transform_world_to_cam(vm: GpuDepthViewMeta, pw: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(
@@ -1057,14 +1184,78 @@ fn dynamic_uniform_layout_entry(binding: u32, min_size: u64) -> wgpu::BindGroupL
 }
 
 #[derive(Default)]
+struct GpuPmSlabCache {
+    ref_buf: Option<(WgpuBuffer<u32>, usize)>,
+    src_buf: Option<(WgpuBuffer<u32>, usize)>,
+    meta_buf: Option<(WgpuBuffer<GpuSourceMeta>, usize)>,
+    ray_buf: Option<(WgpuBuffer<[f32; 4]>, usize)>,
+    src_back_uv_buf: Option<(WgpuBuffer<[f32; 2]>, usize)>,
+    state_a: Option<(WgpuBuffer<GpuPlaneState>, usize)>,
+    state_b: Option<(WgpuBuffer<GpuPlaneState>, usize)>,
+    bg_ba: Option<wgpu::BindGroup>,
+    bg_ab: Option<wgpu::BindGroup>,
+    bg_gc_ba: Option<wgpu::BindGroup>,
+    bg_gc_ab: Option<wgpu::BindGroup>,
+    uniform_gen: u64,
+}
+
+fn ensure_upload_slab<T: Pod>(
+    device: &WgpuDevice,
+    slot: &mut Option<(WgpuBuffer<T>, usize)>,
+    data: &[T],
+) -> Result<bool> {
+    let need = data.len().max(1);
+    let reallocated = slot.as_ref().is_none_or(|(_, cap)| *cap < need);
+    if reallocated {
+        if let Some((old, _)) = slot.take() {
+            device.recycle_storage_buffer(old);
+        }
+        let buf = device.allocate_uninitialized_slab::<T>(need).map_err(|_| {
+            TheiaError::Numerical("hephaestus cached storage slab allocation failed")
+        })?;
+        device
+            .write_sub_buffer(&buf, 0, data)
+            .map_err(|_| TheiaError::Numerical("hephaestus cached storage slab upload failed"))?;
+        *slot = Some((buf, need));
+    } else if let Some((buf, _)) = slot.as_ref() {
+        device
+            .write_sub_buffer(buf, 0, data)
+            .map_err(|_| TheiaError::Numerical("hephaestus cached storage slab update failed"))?;
+    }
+    Ok(reallocated)
+}
+
+fn ensure_state_slab(
+    device: &WgpuDevice,
+    slot: &mut Option<(WgpuBuffer<GpuPlaneState>, usize)>,
+    n_pix: usize,
+) -> Result<bool> {
+    let reallocated = slot.as_ref().is_none_or(|(_, cap)| *cap != n_pix);
+    if reallocated {
+        if let Some((old, _)) = slot.take() {
+            device.recycle_storage_buffer(old);
+        }
+        let buf = device
+            .allocate_uninitialized_slab::<GpuPlaneState>(n_pix)
+            .map_err(|_| TheiaError::Numerical("GPU slab alloc of plane state failed"))?;
+        *slot = Some((buf, n_pix));
+    }
+    Ok(reallocated)
+}
+
+#[derive(Default)]
 struct GpuMvsHostScratch {
     rays: Vec<[f32; 4]>,
     ref_packed: Vec<u32>,
     src_packed: Vec<u32>,
+    src_back_uvs: Vec<[f32; 2]>,
+    init_states: Vec<GpuPlaneState>,
     src_metas: Vec<GpuSourceMeta>,
     step_uniforms: Vec<PatchMatchUniforms>,
     uniform_bytes: Vec<u8>,
     pm_uniform_buf: Option<(wgpu::Buffer, usize)>,
+    pm_uniform_gen: u64,
+    pm_slabs: GpuPmSlabCache,
     all_depths: Vec<f32>,
     all_normals: Vec<[f32; 4]>,
     df_metas: Vec<GpuDepthViewMeta>,
@@ -1089,7 +1280,7 @@ fn write_dynamic_uniform_buffer<T: Pod>(
     stride: usize,
     packed: &mut Vec<u8>,
     slot: &mut Option<(wgpu::Buffer, usize)>,
-) {
+) -> bool {
     let total_bytes = (items.len() * stride).max(stride);
     packed.resize(total_bytes, 0);
     let elem_bytes = core::mem::size_of::<T>();
@@ -1111,6 +1302,7 @@ fn write_dynamic_uniform_buffer<T: Pod>(
     if let Some((buffer, _)) = slot.as_ref() {
         device.queue().write_buffer(buffer, 0, packed);
     }
+    needs_new
 }
 
 /// Reusable cross-vendor `hephaestus-wgpu` compute context with precompiled single-submit batched
@@ -1121,6 +1313,11 @@ pub struct GpuMvsContext {
     pm_layout: wgpu::BindGroupLayout,
     pm_init: wgpu::ComputePipeline,
     pm_step: wgpu::ComputePipeline,
+    pm_gc: std::sync::OnceLock<(
+        wgpu::BindGroupLayout,
+        wgpu::ComputePipeline,
+        wgpu::ComputePipeline,
+    )>,
     df_layout: wgpu::BindGroupLayout,
     depth_filter: wgpu::ComputePipeline,
     uniform_stride_pm: usize,
@@ -1163,7 +1360,7 @@ impl GpuMvsContext {
             .next_multiple_of(align)
             .max(align);
 
-        let pm_source = format!("{WGSL_COMMON_CAMERA}\n{WGSL_PATCHMATCH_BODY}");
+        let pm_source = pm_photo_wgsl();
         let pm_shader = device
             .inner()
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1216,7 +1413,7 @@ impl GpuMvsContext {
                 cache: None,
             });
 
-        let df_source = format!("{WGSL_COMMON_CAMERA}\n{WGSL_DEPTH_FILTER_BODY}");
+        let df_source = depth_filter_wgsl();
         let df_shader = device
             .inner()
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1263,12 +1460,87 @@ impl GpuMvsContext {
             pm_layout,
             pm_init,
             pm_step,
+            pm_gc: std::sync::OnceLock::new(),
             df_layout,
             depth_filter,
             uniform_stride_pm,
             uniform_stride_df,
             scratch: std::sync::Mutex::new(GpuMvsHostScratch::default()),
         })
+    }
+
+    fn ensure_pm_gc_pipelines(
+        &self,
+    ) -> Result<&(
+        wgpu::BindGroupLayout,
+        wgpu::ComputePipeline,
+        wgpu::ComputePipeline,
+    )> {
+        if self.device.limits().max_storage_buffers_per_shader_stage < 7 {
+            return Err(TheiaError::Numerical(
+                "hephaestus-wgpu device requires >= 7 storage buffers for geometric PatchMatch",
+            ));
+        }
+        Ok(self.pm_gc.get_or_init(|| {
+            let src = pm_gc_wgsl();
+            let shader = self
+                .device
+                .inner()
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("theia-mvs-patchmatch-gc"),
+                    source: wgpu::ShaderSource::Wgsl(src.into()),
+                });
+            let layout =
+                self.device
+                    .inner()
+                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("theia-mvs-pm-gc-layout"),
+                        entries: &[
+                            storage_layout_entry(0, true),
+                            storage_layout_entry(1, true),
+                            storage_layout_entry(2, true),
+                            storage_layout_entry(3, true),
+                            storage_layout_entry(4, true),
+                            storage_layout_entry(5, false),
+                            dynamic_uniform_layout_entry(
+                                6,
+                                core::mem::size_of::<PatchMatchUniforms>() as u64,
+                            ),
+                            storage_layout_entry(7, true),
+                        ],
+                    });
+            let pipe_layout =
+                self.device
+                    .inner()
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("theia-mvs-pm-gc-pipe-layout"),
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    });
+            let init_pipe =
+                self.device
+                    .inner()
+                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("theia-mvs-pm-init-gc"),
+                        layout: Some(&pipe_layout),
+                        module: &shader,
+                        entry_point: Some("pm_init"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        cache: None,
+                    });
+            let step_pipe =
+                self.device
+                    .inner()
+                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("theia-mvs-pm-step-gc"),
+                        layout: Some(&pipe_layout),
+                        module: &shader,
+                        entry_point: Some("pm_step"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        cache: None,
+                    });
+            (layout, init_pipe, step_pipe)
+        }))
     }
 
     /// Borrow the underlying `hephaestus-wgpu` device.
@@ -1279,14 +1551,14 @@ impl GpuMvsContext {
 
     /// GPU-accelerated red-black checkerboard `N`-view slanted-plane `PatchMatch` MVS via
     /// `hephaestus-wgpu` WGSL compute shaders, recording initialization and all red-black
-    /// propagation/refinement iterations into a single GPU command submission with slab recycling.
+    /// propagation/refinement iterations into a single GPU command submission with persistent
+    /// cached device slabs and ping-pong bind groups.
     ///
     /// For `sources.len() > 16`, automatically delegates to the exact CPU `moirai` implementation
     /// so no source view is ever silently dropped.
     ///
     /// # Errors
     /// Returns [`TheiaError::Numerical`] if buffer allocation, GPU dispatch, or readback fails.
-    #[allow(clippy::too_many_lines)]
     pub fn patchmatch_mvs<C: GpuProjectableCamera + Sync, M: MaskPredicate + Sync>(
         &self,
         cam: &C,
@@ -1296,6 +1568,85 @@ impl GpuMvsContext {
         mask: &M,
         cfg: PatchMatchConfig,
     ) -> Result<PatchMatchResult> {
+        if sources.len() > MAX_GPU_SOURCES {
+            let mut ws = PatchMatchWorkspace::new();
+            return Ok(patchmatch_mvs_with_workspace(
+                cam, ref_img, ref_pose, sources, mask, cfg, &mut ws,
+            ));
+        }
+        let views: Vec<(SourceView<'_>, Option<&[f32]>)> =
+            sources.iter().map(|&sv| (sv, None)).collect();
+        self.patchmatch_mvs_impl(
+            cam,
+            SourceView {
+                image: ref_img,
+                pose: *ref_pose,
+            },
+            &views,
+            mask,
+            cfg,
+            (None, 0.0, 0.0),
+        )
+    }
+
+    /// GPU-accelerated COLMAP-style 2nd-pass geometric-consistency `PatchMatch` MVS reusing
+    /// persistent cached device slabs and pass-1 neighbor depths.
+    ///
+    /// # Errors
+    /// Returns [`TheiaError::Numerical`] if buffer allocation, GPU dispatch, or readback fails.
+    pub fn patchmatch_mvs_geometric<C: GpuProjectableCamera + Sync, M: MaskPredicate + Sync>(
+        &self,
+        cam: &C,
+        ref_view: SourceView<'_>,
+        pass: GeometricConsistencyPass<'_>,
+        mask: &M,
+        cfg: PatchMatchConfig,
+    ) -> Result<PatchMatchResult> {
+        if pass.sources.len() > MAX_GPU_SOURCES {
+            let mut ws = PatchMatchWorkspace::new();
+            return Ok(patchmatch_mvs_geometric_with_workspace(
+                cam, ref_view, pass, mask, cfg, &mut ws,
+            ));
+        }
+        let views: Vec<(SourceView<'_>, Option<&[f32]>)> = pass
+            .sources
+            .iter()
+            .map(|gv| {
+                let n_px = (gv.view.image.width() as usize)
+                    .saturating_mul(gv.view.image.height() as usize);
+                (
+                    gv.view,
+                    (gv.depth.len() >= n_px).then_some(&gv.depth[..n_px]),
+                )
+            })
+            .collect();
+        let gc_w = if pass.config.weight.is_finite() && pass.config.weight > 0.0 {
+            pass.config.weight
+        } else {
+            0.0
+        };
+        let gc_max =
+            if pass.config.max_reproj_error.is_finite() && pass.config.max_reproj_error > 0.0 {
+                pass.config.max_reproj_error
+            } else {
+                3.0
+            };
+        self.patchmatch_mvs_impl(cam, ref_view, &views, mask, cfg, (pass.init, gc_w, gc_max))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn patchmatch_mvs_impl<C: GpuProjectableCamera + Sync, M: MaskPredicate + Sync>(
+        &self,
+        cam: &C,
+        ref_view: SourceView<'_>,
+        sources: &[(SourceView<'_>, Option<&[f32]>)],
+        mask: &M,
+        cfg: PatchMatchConfig,
+        gc: (Option<&PatchMatchResult>, f64, f64),
+    ) -> Result<PatchMatchResult> {
+        let ref_img = ref_view.image;
+        let ref_pose = &ref_view.pose;
+        let (init, gc_weight, gc_max_reproj) = gc;
         let w = ref_img.width() as usize;
         let h = ref_img.height() as usize;
         let empty = PatchMatchResult {
@@ -1318,12 +1669,6 @@ impl GpuMvsContext {
         {
             return Ok(empty);
         }
-        if sources.len() > MAX_GPU_SOURCES {
-            let mut ws = PatchMatchWorkspace::new();
-            return Ok(patchmatch_mvs_with_workspace(
-                cam, ref_img, ref_pose, sources, mask, cfg, &mut ws,
-            ));
-        }
 
         let n_pix = w * h;
         let wf = w as f64;
@@ -1337,10 +1682,14 @@ impl GpuMvsContext {
             rays,
             ref_packed,
             src_packed,
+            src_back_uvs,
+            init_states,
             src_metas,
             step_uniforms,
             uniform_bytes,
             pm_uniform_buf,
+            pm_uniform_gen,
+            pm_slabs,
             ..
         } = &mut *scratch;
         rays.clear();
@@ -1381,18 +1730,62 @@ impl GpuMvsContext {
 
         let total_src_words: usize = sources
             .iter()
-            .map(|sv| sv.image.as_raw().len().div_ceil(4))
+            .map(|(sv, _)| sv.image.as_raw().len().div_ceil(4))
             .sum();
         src_packed.clear();
         src_packed.reserve(total_src_words.max(1));
+        let use_gc = gc_weight > 0.0;
+        src_back_uvs.clear();
+        if use_gc {
+            let total_d: usize = sources.iter().map(|(_, d)| d.map_or(0, <[f32]>::len)).sum();
+            src_back_uvs.reserve(total_d.max(1));
+        }
         src_metas.clear();
         src_metas.reserve(sources.len());
-        for sv in sources {
+        for (sv, opt_depth) in sources {
             let byte_off = u32::try_from(src_packed.len() * 4)
                 .map_err(|_| TheiaError::Numerical("GPU source image buffer overflow"))?;
             pack_u8_to_u32(sv.image.as_raw(), src_packed);
             let rel_r = sv.pose.r * ref_pose.r.transpose();
             let rel_t = sv.pose.t - rel_r * ref_pose.t;
+            let back_off = if use_gc {
+                if let Some(d_slice) = opt_depth {
+                    let off = u32::try_from(src_back_uvs.len())
+                        .map_err(|_| TheiaError::Numerical("GPU source back-UV buffer overflow"))?;
+                    let sw = sv.image.width() as usize;
+                    let sh = sv.image.height() as usize;
+                    let rel_r_t = rel_r.transpose();
+                    for sy in 0..sh {
+                        let yf = sy as f64;
+                        let row = sy * sw;
+                        for sx in 0..sw {
+                            let d_src = d_slice[row + sx];
+                            let mut uv_out = [-1e9_f32, -1e9_f32];
+                            if d_src.is_finite()
+                                && d_src > 0.0
+                                && let Some(ray_s) = cam.unproject(Point2::new(sx as f64, yf))
+                                && ray_s.z.is_finite()
+                                && ray_s.z > 1e-6
+                            {
+                                let p_s = ray_s * (f64::from(d_src) / ray_s.z);
+                                let p_back = rel_r_t * (p_s - rel_t);
+                                if let Some(uv_b) = cam.project(p_back)
+                                    && uv_b.x.is_finite()
+                                    && uv_b.y.is_finite()
+                                {
+                                    uv_out = [uv_b.x as f32, uv_b.y as f32];
+                                }
+                            }
+                            src_back_uvs.push(uv_out);
+                        }
+                    }
+                    off
+                } else {
+                    u32::MAX
+                }
+            } else {
+                u32::MAX
+            };
             src_metas.push(GpuSourceMeta {
                 rel_r_row0_tx: [
                     rel_r[(0, 0)] as f32,
@@ -1412,25 +1805,61 @@ impl GpuMvsContext {
                     rel_r[(2, 2)] as f32,
                     rel_t.z as f32,
                 ],
-                dims_off: [sv.image.width(), sv.image.height(), byte_off, 0],
+                dims_off: [sv.image.width(), sv.image.height(), byte_off, back_off],
             });
         }
         if src_packed.is_empty() {
             src_packed.push(0);
         }
+        if src_back_uvs.is_empty() {
+            src_back_uvs.push([-1e9_f32, -1e9_f32]);
+        }
 
-        let ref_buf = upload_pooled_slab(&self.device, ref_packed)?;
-        let src_buf = upload_pooled_slab(&self.device, src_packed)?;
-        let meta_buf = upload_pooled_slab(&self.device, src_metas)?;
-        let ray_buf = upload_pooled_slab(&self.device, rays)?;
-        let state_a = self
-            .device
-            .allocate_uninitialized_slab::<GpuPlaneState>(n_pix)
-            .map_err(|_| TheiaError::Numerical("GPU slab alloc of state_a failed"))?;
-        let state_b = self
-            .device
-            .allocate_uninitialized_slab::<GpuPlaneState>(n_pix)
-            .map_err(|_| TheiaError::Numerical("GPU slab alloc of state_b failed"))?;
+        let mut dirty_bg = false;
+        dirty_bg |= ensure_upload_slab(&self.device, &mut pm_slabs.ref_buf, ref_packed)?;
+        dirty_bg |= ensure_upload_slab(&self.device, &mut pm_slabs.src_buf, src_packed)?;
+        dirty_bg |= ensure_upload_slab(&self.device, &mut pm_slabs.meta_buf, src_metas)?;
+        dirty_bg |= ensure_upload_slab(&self.device, &mut pm_slabs.ray_buf, rays)?;
+        let mut dirty_gc_bg = dirty_bg;
+        if use_gc {
+            dirty_gc_bg |=
+                ensure_upload_slab(&self.device, &mut pm_slabs.src_back_uv_buf, src_back_uvs)?;
+        }
+        let state_dirty = ensure_state_slab(&self.device, &mut pm_slabs.state_a, n_pix)?
+            | ensure_state_slab(&self.device, &mut pm_slabs.state_b, n_pix)?;
+        dirty_bg |= state_dirty;
+        dirty_gc_bg |= state_dirty;
+
+        let has_init = if let Some(init_res) = init
+            && init_res.depth.len() == n_pix
+            && init_res.normals.len() == n_pix
+            && let Some((state_b, _)) = pm_slabs.state_b.as_ref()
+        {
+            init_states.clear();
+            init_states.reserve(n_pix);
+            for i in 0..n_pix {
+                let d = init_res.depth[i];
+                let n = init_res.normals[i];
+                let ok = d.is_finite() && d > 0.0 && n.iter().all(|c| c.is_finite());
+                if ok {
+                    init_states.push(GpuPlaneState {
+                        depth_score: [d, 0.0, 0.0, 0.0],
+                        normal_pad: [n[0], n[1], n[2], 0.0],
+                    });
+                } else {
+                    init_states.push(GpuPlaneState {
+                        depth_score: [0.0, -2.0, 0.0, 0.0],
+                        normal_pad: [0.0, 0.0, -1.0, 0.0],
+                    });
+                }
+            }
+            self.device
+                .write_sub_buffer(state_b, 0, init_states)
+                .map_err(|_| TheiaError::Numerical("GPU init state upload failed"))?;
+            1.0_f32
+        } else {
+            0.0_f32
+        };
 
         let seed_lo = (cfg.seed & 0xFFFF_FFFF) as u32;
         let seed_hi = (cfg.seed >> 32) as u32;
@@ -1460,6 +1889,7 @@ impl GpuMvsContext {
                 0.0,
             ],
             bilateral_cfg: [inv_gamma, min_std, 0.0, 0.0],
+            gc_cfg: [gc_weight as f32, gc_max_reproj as f32, has_init, 0.0],
         };
         let total_steps = 1usize
             .checked_add(cfg.iterations.saturating_mul(2))
@@ -1475,127 +1905,257 @@ impl GpuMvsContext {
                 step_uniforms.push(u);
             }
         }
-        write_dynamic_uniform_buffer(
+        if write_dynamic_uniform_buffer(
             &self.device,
             "theia-mvs-pm-uniforms",
             step_uniforms,
             self.uniform_stride_pm,
             uniform_bytes,
             pm_uniform_buf,
-        );
+        ) {
+            *pm_uniform_gen = pm_uniform_gen.wrapping_add(1);
+        }
+        if pm_slabs.uniform_gen != *pm_uniform_gen {
+            dirty_bg = true;
+            dirty_gc_bg = true;
+            pm_slabs.uniform_gen = *pm_uniform_gen;
+        }
+        if dirty_bg {
+            pm_slabs.bg_ba = None;
+            pm_slabs.bg_ab = None;
+        }
+        if dirty_gc_bg {
+            pm_slabs.bg_gc_ba = None;
+            pm_slabs.bg_gc_ab = None;
+        }
+
         let Some((uniform_buf, _)) = pm_uniform_buf.as_ref() else {
             return Err(TheiaError::Numerical("PatchMatch uniform buffer missing"));
         };
-        let uniform_elem_size = NonZeroU64::new(core::mem::size_of::<PatchMatchUniforms>() as u64);
-
-        // Two ping-pong bind groups cover both `pm_init` (writes state_a via ba) and all `pm_step`
-        // passes without allocating a bind group per iteration.
-        let make_bg = |label,
-                       read_state: &WgpuBuffer<GpuPlaneState>,
-                       write_state: &WgpuBuffer<GpuPlaneState>| {
-            self.device
-                .inner()
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(label),
-                    layout: &self.pm_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: ref_buf.logical_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: src_buf.logical_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: meta_buf.logical_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: ray_buf.logical_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: read_state.logical_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: write_state.logical_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: uniform_buf,
-                                offset: 0,
-                                size: uniform_elem_size,
-                            }),
-                        },
-                    ],
-                })
+        let Some((ref_buf, _)) = pm_slabs.ref_buf.as_ref() else {
+            return Err(TheiaError::Numerical("PatchMatch ref buffer missing"));
         };
-        // `bg_ba` writes `state_a` (reading `state_b`); `bg_ab` writes `state_b` (reading `state_a`).
-        let bg_ba = make_bg("theia-mvs-pm-bg-ba", &state_b, &state_a);
-        let bg_ab = make_bg("theia-mvs-pm-bg-ab", &state_a, &state_b);
+        let Some((src_buf, _)) = pm_slabs.src_buf.as_ref() else {
+            return Err(TheiaError::Numerical("PatchMatch src buffer missing"));
+        };
+        let Some((meta_buf, _)) = pm_slabs.meta_buf.as_ref() else {
+            return Err(TheiaError::Numerical("PatchMatch meta buffer missing"));
+        };
+        let Some((ray_buf, _)) = pm_slabs.ray_buf.as_ref() else {
+            return Err(TheiaError::Numerical("PatchMatch ray buffer missing"));
+        };
+        let Some((state_a, _)) = pm_slabs.state_a.as_ref() else {
+            return Err(TheiaError::Numerical("PatchMatch state_a buffer missing"));
+        };
+        let Some((state_b, _)) = pm_slabs.state_b.as_ref() else {
+            return Err(TheiaError::Numerical("PatchMatch state_b buffer missing"));
+        };
 
+        let uniform_elem_size = NonZeroU64::new(core::mem::size_of::<PatchMatchUniforms>() as u64);
         let gx = ref_img.width().div_ceil(WORKGROUP_SIZE);
         let gy = ref_img.height().div_ceil(WORKGROUP_SIZE);
 
         self.device
             .flush_batch()
             .map_err(|_| TheiaError::Numerical("hephaestus batch flush failed"))?;
-        let mut encoder =
-            self.device
-                .inner()
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("theia-mvs-pm-encoder"),
+
+        if use_gc {
+            let (gc_layout, gc_init_pipe, gc_step_pipe) = self.ensure_pm_gc_pipelines()?;
+            let Some((src_back_uv_buf, _)) = pm_slabs.src_back_uv_buf.as_ref() else {
+                return Err(TheiaError::Numerical(
+                    "PatchMatch src_back_uv buffer missing",
+                ));
+            };
+            if pm_slabs.bg_gc_ba.is_none() || pm_slabs.bg_gc_ab.is_none() {
+                let make_gc_bg =
+                    |label,
+                     read_state: &WgpuBuffer<GpuPlaneState>,
+                     write_state: &WgpuBuffer<GpuPlaneState>| {
+                        self.device
+                            .inner()
+                            .create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some(label),
+                                layout: gc_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: ref_buf.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: src_buf.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 2,
+                                        resource: meta_buf.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 3,
+                                        resource: ray_buf.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 4,
+                                        resource: read_state.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 5,
+                                        resource: write_state.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 6,
+                                        resource: wgpu::BindingResource::Buffer(
+                                            wgpu::BufferBinding {
+                                                buffer: uniform_buf,
+                                                offset: 0,
+                                                size: uniform_elem_size,
+                                            },
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 7,
+                                        resource: src_back_uv_buf.logical_binding(),
+                                    },
+                                ],
+                            })
+                    };
+                pm_slabs.bg_gc_ba = Some(make_gc_bg("theia-mvs-pm-gc-bg-ba", state_b, state_a));
+                pm_slabs.bg_gc_ab = Some(make_gc_bg("theia-mvs-pm-gc-bg-ab", state_a, state_b));
+            }
+            let (Some(bg_ba), Some(bg_ab)) =
+                (pm_slabs.bg_gc_ba.as_ref(), pm_slabs.bg_gc_ab.as_ref())
+            else {
+                return Err(TheiaError::Numerical("PatchMatch GC bind groups missing"));
+            };
+            // Single-encoder batched submit (matches Pass-1 now that `unproject_cam_z1` is gone).
+            let mut encoder =
+                self.device
+                    .inner()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("theia-mvs-pm-gc-encoder"),
+                    });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("theia-mvs-pm-gc-init-pass"),
+                    timestamp_writes: None,
                 });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("theia-mvs-pm-init-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pm_init);
-            pass.set_bind_group(0, &bg_ba, &[0]);
-            pass.dispatch_workgroups(gx, gy, 1);
+                pass.set_pipeline(gc_init_pipe);
+                pass.set_bind_group(0, bg_ba, &[0]);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+            for step_idx in 1..total_steps {
+                let dyn_off = u32::try_from(step_idx * self.uniform_stride_pm).map_err(|_| {
+                    TheiaError::Numerical("PatchMatch uniform dynamic offset overflow")
+                })?;
+                let bg = if step_idx % 2 == 1 { bg_ab } else { bg_ba };
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("theia-mvs-pm-gc-step-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(gc_step_pipe);
+                pass.set_bind_group(0, bg, &[dyn_off]);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+            self.device.queue().submit(Some(encoder.finish()));
+        } else {
+            if pm_slabs.bg_ba.is_none() || pm_slabs.bg_ab.is_none() {
+                let make_bg =
+                    |label,
+                     read_state: &WgpuBuffer<GpuPlaneState>,
+                     write_state: &WgpuBuffer<GpuPlaneState>| {
+                        self.device
+                            .inner()
+                            .create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some(label),
+                                layout: &self.pm_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: ref_buf.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: src_buf.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 2,
+                                        resource: meta_buf.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 3,
+                                        resource: ray_buf.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 4,
+                                        resource: read_state.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 5,
+                                        resource: write_state.logical_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 6,
+                                        resource: wgpu::BindingResource::Buffer(
+                                            wgpu::BufferBinding {
+                                                buffer: uniform_buf,
+                                                offset: 0,
+                                                size: uniform_elem_size,
+                                            },
+                                        ),
+                                    },
+                                ],
+                            })
+                    };
+                pm_slabs.bg_ba = Some(make_bg("theia-mvs-pm-bg-ba", state_b, state_a));
+                pm_slabs.bg_ab = Some(make_bg("theia-mvs-pm-bg-ab", state_a, state_b));
+            }
+            let (Some(bg_ba), Some(bg_ab)) = (pm_slabs.bg_ba.as_ref(), pm_slabs.bg_ab.as_ref())
+            else {
+                return Err(TheiaError::Numerical("PatchMatch bind groups missing"));
+            };
+            let mut encoder =
+                self.device
+                    .inner()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("theia-mvs-pm-encoder"),
+                    });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("theia-mvs-pm-init-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pm_init);
+                pass.set_bind_group(0, bg_ba, &[0]);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+            for step_idx in 1..total_steps {
+                let dyn_off = u32::try_from(step_idx * self.uniform_stride_pm).map_err(|_| {
+                    TheiaError::Numerical("PatchMatch uniform dynamic offset overflow")
+                })?;
+                let bg = if step_idx % 2 == 1 { bg_ab } else { bg_ba };
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("theia-mvs-pm-step-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pm_step);
+                pass.set_bind_group(0, bg, &[dyn_off]);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+            self.device.queue().submit(Some(encoder.finish()));
         }
-        // `2 * iterations` ping-pong passes: odd steps read state_a -> state_b, even steps read
-        // state_b -> state_a, so the final converged state always resides in `state_a`.
-        for step_idx in 1..total_steps {
-            let dyn_off = u32::try_from(step_idx * self.uniform_stride_pm)
-                .map_err(|_| TheiaError::Numerical("PatchMatch uniform dynamic offset overflow"))?;
-            let bg = if step_idx % 2 == 1 { &bg_ab } else { &bg_ba };
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("theia-mvs-pm-step-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pm_step);
-            pass.set_bind_group(0, bg, &[dyn_off]);
-            pass.dispatch_workgroups(gx, gy, 1);
-        }
-        self.device.queue().submit(Some(encoder.finish()));
 
         let host_state = self
             .device
-            .download_owned(&state_a)
+            .download_owned(state_a)
             .map_err(|_| TheiaError::Numerical("GPU PatchMatch readback failed"))?;
 
-        // Recycle all transient storage slabs back into hephaestus's size-class pool.
-        self.device.recycle_storage_buffer(ref_buf);
-        self.device.recycle_storage_buffer(src_buf);
-        self.device.recycle_storage_buffer(meta_buf);
-        self.device.recycle_storage_buffer(ray_buf);
-        self.device.recycle_storage_buffer(state_a);
-        self.device.recycle_storage_buffer(state_b);
-
-        let min_zncc = cfg.min_zncc as f32;
+        let min_keep = (cfg.min_zncc - 0.5 * gc_weight * gc_max_reproj) as f32;
         let mut out_depth = Vec::with_capacity(n_pix);
         let mut out_normals = Vec::with_capacity(n_pix);
         let mut out_scores = Vec::with_capacity(n_pix);
         for st in &host_state {
             let sc = st.depth_score[1];
             let d = st.depth_score[0];
-            if sc.is_finite() && d.is_finite() && d > 0.0 && sc >= min_zncc {
+            if sc.is_finite() && d.is_finite() && d > 0.0 && sc >= min_keep {
                 out_depth.push(d);
                 out_normals.push([st.normal_pad[0], st.normal_pad[1], st.normal_pad[2]]);
                 out_scores.push(sc);
@@ -1747,7 +2307,7 @@ impl GpuMvsContext {
                 thresholds: [max_rel, max_reproj_sq, min_norm_cos, 0.0],
             });
         }
-        write_dynamic_uniform_buffer(
+        let _ = write_dynamic_uniform_buffer(
             &self.device,
             "theia-mvs-df-uniforms",
             uniforms,
@@ -2598,10 +3158,12 @@ mod tests {
             ShaderCapabilities, ShaderValidationCache, WgslTarget, validate_batch,
         };
 
-        let pm_src = format!("{WGSL_COMMON_CAMERA}\n{WGSL_PATCHMATCH_BODY}");
-        let df_src = format!("{WGSL_COMMON_CAMERA}\n{WGSL_DEPTH_FILTER_BODY}");
+        let pm_src = pm_photo_wgsl();
+        let pm_gc_src = pm_gc_wgsl();
+        let df_src = depth_filter_wgsl();
         let shaders = [
             ("theia-mvs-patchmatch", pm_src.as_str()),
+            ("theia-mvs-patchmatch-gc", pm_gc_src.as_str()),
             ("theia-mvs-depth-filter", df_src.as_str()),
         ];
 
@@ -2609,16 +3171,16 @@ mod tests {
         let reports =
             validate_batch::<WgslTarget>(&shaders, ShaderCapabilities::baseline(), Some(&cache))
                 .expect("theia-mvs WGSL shaders validate via hephaestus-wgpu");
-        assert_eq!(reports.len(), 2);
+        assert_eq!(reports.len(), 3);
         assert!(reports.iter().all(|r| r.entry_points >= 1));
-        assert_eq!(cache.stats().entries, 2);
+        assert_eq!(cache.stats().entries, 3);
 
         // Second pass hits the zero-copy content-hashed cache without re-parsing.
         let cached =
             validate_batch::<WgslTarget>(&shaders, ShaderCapabilities::baseline(), Some(&cache))
                 .expect("cached validation succeeds");
         assert_eq!(reports, cached);
-        assert_eq!(cache.stats().hits, 2);
+        assert_eq!(cache.stats().hits, 3);
     }
 
     #[cfg(feature = "shader-validation")]
@@ -2628,10 +3190,12 @@ mod tests {
             PortableComputeTargets, ShaderCapabilities, ShaderValidationCache, validate_batch,
         };
 
-        let pm_src = format!("{WGSL_COMMON_CAMERA}\n{WGSL_PATCHMATCH_BODY}");
-        let df_src = format!("{WGSL_COMMON_CAMERA}\n{WGSL_DEPTH_FILTER_BODY}");
+        let pm_src = pm_photo_wgsl();
+        let pm_gc_src = pm_gc_wgsl();
+        let df_src = depth_filter_wgsl();
         let shaders = [
             ("theia-mvs-patchmatch", pm_src.as_str()),
+            ("theia-mvs-patchmatch-gc", pm_gc_src.as_str()),
             ("theia-mvs-depth-filter", df_src.as_str()),
         ];
 
@@ -2639,18 +3203,172 @@ mod tests {
         let caps = ShaderCapabilities::all_portable();
         let reports = validate_batch::<PortableComputeTargets>(&shaders, caps, Some(&cache))
             .expect("theia-mvs WGSL shaders lower to SPIR-V 1.3, HLSL SM 5.1/6.0, and MSL 2.3 via hephaestus-wgpu");
-        assert_eq!(reports.len(), 2);
-        for (label, report) in ["patchmatch", "depth-filter"].into_iter().zip(&reports) {
+        assert_eq!(reports.len(), 3);
+        for (label, report) in ["patchmatch", "patchmatch-gc", "depth-filter"]
+            .into_iter()
+            .zip(&reports)
+        {
             assert!(report.spirv_words > 16, "{label} invalid SPIR-V output");
             assert!(report.hlsl_sm51_bytes > 0, "{label} empty HLSL SM 5.1");
             assert!(report.hlsl_sm60_bytes > 0, "{label} empty HLSL SM 6.0");
             assert!(report.msl_bytes > 0, "{label} empty MSL 2.3");
         }
-        assert_eq!(cache.stats().entries, 2);
+        assert_eq!(cache.stats().entries, 3);
 
         let cached = validate_batch::<PortableComputeTargets>(&shaders, caps, Some(&cache))
             .expect("cached lowering succeeds");
         assert_eq!(reports, cached);
-        assert_eq!(cache.stats().hits, 2);
+        assert_eq!(cache.stats().hits, 3);
+    }
+
+    #[test]
+    fn gpu_patchmatch_slab_cache_reuse_matches_fresh_context() {
+        let Ok(ctx) = GpuMvsContext::try_new() else {
+            return;
+        };
+        let Ok(fresh_ctx) = GpuMvsContext::try_new() else {
+            return;
+        };
+        let cam = Pinhole::try_new(110.0, 110.0, 32.0, 24.0).unwrap();
+        let plane_n = Vector3::new(0.18, -0.12, -0.97).normalize();
+        let poses = [
+            CameraPose::identity(),
+            CameraPose::new(
+                so3_exp(Vector3::new(0.0, -0.05, 0.0)),
+                Vector3::new(0.28, 0.0, 0.0),
+            ),
+            CameraPose::new(
+                so3_exp(Vector3::new(0.0, 0.05, 0.0)),
+                Vector3::new(-0.28, 0.0, 0.0),
+            ),
+        ];
+        let cfg = PatchMatchConfig {
+            min_depth: 2.0,
+            max_depth: 6.0,
+            patch_radius: 3,
+            iterations: 2,
+            min_zncc: 0.4,
+            seed: 77,
+            ..PatchMatchConfig::default()
+        };
+        let imgs_s = synth_textured_plane_views(&cam, 64, 48, plane_n, 4.0, &poses);
+        let src_s = [
+            SourceView {
+                image: &imgs_s[1],
+                pose: poses[1],
+            },
+            SourceView {
+                image: &imgs_s[2],
+                pose: poses[2],
+            },
+        ];
+        // Reuse cached slabs 3x at same size, then larger, then smaller.
+        let _r1 = ctx
+            .patchmatch_mvs(&cam, &imgs_s[0], &poses[0], &src_s, &FullFrame, cfg)
+            .unwrap();
+        let _r2 = ctx
+            .patchmatch_mvs(&cam, &imgs_s[0], &poses[0], &src_s, &FullFrame, cfg)
+            .unwrap();
+        let cam_l = Pinhole::try_new(130.0, 130.0, 40.0, 30.0).unwrap();
+        let imgs_l = synth_textured_plane_views(&cam_l, 80, 60, plane_n, 4.0, &poses);
+        let src_l = [
+            SourceView {
+                image: &imgs_l[1],
+                pose: poses[1],
+            },
+            SourceView {
+                image: &imgs_l[2],
+                pose: poses[2],
+            },
+        ];
+        let _rl = ctx
+            .patchmatch_mvs(&cam_l, &imgs_l[0], &poses[0], &src_l, &FullFrame, cfg)
+            .unwrap();
+        let r_after = ctx
+            .patchmatch_mvs(&cam, &imgs_s[0], &poses[0], &src_s, &FullFrame, cfg)
+            .unwrap();
+        let r_fresh = fresh_ctx
+            .patchmatch_mvs(&cam, &imgs_s[0], &poses[0], &src_s, &FullFrame, cfg)
+            .unwrap();
+        for (&a, &b) in r_after.scores.iter().zip(&r_fresh.scores) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn gpu_patchmatch_geometric_matches_cpu() {
+        let Ok(ctx) = GpuMvsContext::try_new() else {
+            return;
+        };
+        let cam = Pinhole::try_new(110.0, 110.0, 32.0, 24.0).unwrap();
+        let plane_n = Vector3::new(0.18, -0.12, -0.97).normalize();
+        let poses = [
+            CameraPose::identity(),
+            CameraPose::new(
+                so3_exp(Vector3::new(0.0, -0.05, 0.0)),
+                Vector3::new(0.28, 0.0, 0.0),
+            ),
+            CameraPose::new(
+                so3_exp(Vector3::new(0.0, 0.05, 0.0)),
+                Vector3::new(-0.28, 0.0, 0.0),
+            ),
+        ];
+        let cfg = PatchMatchConfig {
+            min_depth: 2.0,
+            max_depth: 6.0,
+            patch_radius: 3,
+            iterations: 2,
+            min_zncc: 0.4,
+            seed: 77,
+            ..PatchMatchConfig::default()
+        };
+        let imgs = synth_textured_plane_views(&cam, 64, 48, plane_n, 4.0, &poses);
+        let sv = |i: usize| SourceView {
+            image: &imgs[i],
+            pose: poses[i],
+        };
+        let src_s = [sv(1), sv(2)];
+        let r1 = ctx
+            .patchmatch_mvs(&cam, &imgs[0], &poses[0], &src_s, &FullFrame, cfg)
+            .unwrap();
+        let d_src1 = ctx
+            .patchmatch_mvs(&cam, &imgs[1], &poses[1], &[sv(0)], &FullFrame, cfg)
+            .unwrap();
+        let d_src2 = ctx
+            .patchmatch_mvs(&cam, &imgs[2], &poses[2], &[sv(0)], &FullFrame, cfg)
+            .unwrap();
+        let gc_sources = [
+            crate::patchmatch::GeometricSourceView {
+                view: src_s[0],
+                depth: &d_src1.depth,
+            },
+            crate::patchmatch::GeometricSourceView {
+                view: src_s[1],
+                depth: &d_src2.depth,
+            },
+        ];
+        let pass = GeometricConsistencyPass {
+            sources: &gc_sources,
+            init: Some(&r1),
+            config: crate::patchmatch::GeometricConsistencyConfig::default(),
+        };
+        let gc_gpu = ctx
+            .patchmatch_mvs_geometric(&cam, sv(0), pass, &FullFrame, cfg)
+            .unwrap();
+        let gc_cpu =
+            crate::patchmatch::patchmatch_mvs_geometric(&cam, sv(0), pass, &FullFrame, cfg);
+        let (mut both_valid, mut sum_err) = (0usize, 0.0_f64);
+        for (&dg, &dc) in gc_gpu.depth.iter().zip(&gc_cpu.depth) {
+            if dg.is_finite() && dc.is_finite() {
+                both_valid += 1;
+                sum_err += f64::from((dg - dc).abs());
+            }
+        }
+        assert!(both_valid > 1000, "both_valid={both_valid}");
+        let mean_diff = sum_err / both_valid as f64;
+        assert!(
+            mean_diff < 0.08,
+            "GPU vs CPU geometric PatchMatch diff={mean_diff:.4}"
+        );
     }
 }

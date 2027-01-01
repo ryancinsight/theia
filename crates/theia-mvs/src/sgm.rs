@@ -3,6 +3,17 @@
 
 use theia_core::GrayImage;
 
+/// Subpixel disparity refinement model used after Winner-Takes-All selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SgmSubpixelMode {
+    /// Classical 3-point parabolic fit.
+    #[default]
+    Parabolic,
+    /// Equiangular / symmetric-V interpolation (Haller & Nedevschi, CVPR 2012) to eliminate
+    /// parabolic pixel-locking bias.
+    Equiangular,
+}
+
 /// SGM configuration parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SgmConfig {
@@ -28,6 +39,15 @@ pub struct SgmConfig {
     pub speckle_window: usize,
     /// Maximum disparity difference between adjacent pixels within one speckle component.
     pub speckle_range: f32,
+    /// Use 9×7 Census transform (`u64`, 62 bits) instead of 5×5 (`u32`, 24 bits).
+    pub census_9x7: bool,
+    /// Use symmetric Birchfield–Tomasi (PAMI 1998) sampling-insensitive pixel dissimilarity
+    /// for the `AD` term instead of raw `|I_L - I_R|`.
+    pub birchfield_tomasi: bool,
+    /// Subpixel disparity refinement mode.
+    pub subpixel_mode: SgmSubpixelMode,
+    /// Intensity sigma for bilateral-weighted 3×3 median filter (`0.0` = unweighted median).
+    pub median_sigma_i: f32,
 }
 
 impl Default for SgmConfig {
@@ -43,12 +63,18 @@ impl Default for SgmConfig {
             median_filter: false,
             speckle_window: 0,
             speckle_range: 1.5,
+            census_9x7: false,
+            birchfield_tomasi: false,
+            subpixel_mode: SgmSubpixelMode::Parabolic,
+            median_sigma_i: 0.0,
         }
     }
 }
 
 impl SgmConfig {
-    /// High-quality preset enabling AD-Census, edge-adaptive `P2`, 3×3 median, and speckle filtering.
+    /// High-quality preset enabling 5×5 Census + truncated AD, edge-adaptive `P2`,
+    /// equiangular subpixel refinement (Haller & Nedevschi, CVPR 2012), bilateral 3×3 median,
+    /// and speckle filtering. `census_9x7` and `birchfield_tomasi` remain opt-in flags.
     #[must_use]
     pub const fn high_quality() -> Self {
         Self {
@@ -62,20 +88,30 @@ impl SgmConfig {
             median_filter: true,
             speckle_window: 48,
             speckle_range: 1.5,
+            census_9x7: false,
+            birchfield_tomasi: false,
+            subpixel_mode: SgmSubpixelMode::Equiangular,
+            median_sigma_i: 15.0,
         }
     }
 }
 
 /// Reusable scratch buffers for [`stereo_sgm_with_workspace`].
 ///
-/// Stores the compact `u8` matching cost volume (`<= 72`) and uses `u16` aggregation whenever
-/// `p1 <= 4_000 && p2 <= 4_000` (guaranteeing overflow-free intermediate sums `<= 32_576 <= u16::MAX`,
+/// Stores the compact `u8` matching cost volume (`<= 110`) and uses `u16` aggregation whenever
+/// `p1 <= 4_000 && p2 <= 4_000` (guaranteeing overflow-free intermediate sums `<= 32_880 <= u16::MAX`,
 /// halving peak RAM vs `u32` aggregation, and doubling SIMD lane width), falling back to `u32` only
 /// for extreme penalty settings (`p1 > 4_000 || p2 > 4_000`).
 #[derive(Clone, Debug, Default)]
 pub struct SgmWorkspace {
     census_l: Vec<u32>,
     census_r: Vec<u32>,
+    census_l_u64: Vec<u64>,
+    census_r_u64: Vec<u64>,
+    bt_min_l: Vec<u16>,
+    bt_max_l: Vec<u16>,
+    bt_min_r: Vec<u16>,
+    bt_max_r: Vec<u16>,
     cost: Vec<u8>,
     agg_u16: Vec<u16>,
     prev_u16: [Vec<u16>; 3],
@@ -741,7 +777,121 @@ fn aggregate_8_paths_u32(
     pass!(-1, -1);
 }
 
-fn wta_subpixel_u16_into(agg: &[u16], w: usize, nd: usize, min_disp: usize, out: &mut [f32]) {
+fn census_9x7_into(img: &GrayImage, out: &mut [u64]) {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    let raw = img.as_raw();
+    if w == 0 || h == 0 {
+        return;
+    }
+    let wi = w as isize;
+    let hi = h as isize;
+    moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(out, w, |y, out_row| {
+        let y_int = y >= 3 && y + 3 < h;
+        let row_off = y * w;
+        for (x, slot) in out_row.iter_mut().enumerate().take(w) {
+            let center = raw[row_off + x];
+            let mut bits = 0u64;
+            let mut k = 0u32;
+            if y_int && x >= 4 && x + 4 < w {
+                for dy in -3_isize..=3 {
+                    let srow = (y as isize + dy) as usize * w + x;
+                    for dx in -4_isize..=4 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        if raw[(srow as isize + dx) as usize] < center {
+                            bits |= 1u64 << k;
+                        }
+                        k += 1;
+                    }
+                }
+            } else {
+                for dy in -3_isize..=3 {
+                    let ny = (y as isize + dy).clamp(0, hi - 1) as usize;
+                    for dx in -4_isize..=4 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = (x as isize + dx).clamp(0, wi - 1) as usize;
+                        if raw[ny * w + nx] < center {
+                            bits |= 1u64 << k;
+                        }
+                        k += 1;
+                    }
+                }
+            }
+            *slot = bits;
+        }
+    });
+}
+
+fn precompute_bt_bounds_into(img: &GrayImage, min2: &mut [u16], max2: &mut [u16]) {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    let raw = img.as_raw();
+    if w == 0 || h == 0 {
+        return;
+    }
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let ic = u16::from(raw[row + x]);
+            let il = if x > 0 {
+                u16::from(raw[row + x - 1])
+            } else {
+                ic
+            };
+            let ir = if x + 1 < w {
+                u16::from(raw[row + x + 1])
+            } else {
+                ic
+            };
+            let c2 = ic << 1;
+            let lo_mid = ic + il;
+            let hi_mid = ic + ir;
+            min2[row + x] = c2.min(lo_mid).min(hi_mid);
+            max2[row + x] = c2.max(lo_mid).max(hi_mid);
+        }
+    }
+}
+
+#[inline]
+fn birchfield_tomasi_u8(i_l: u8, min_l: u16, max_l: u16, i_r: u8, min_r: u16, max_r: u16) -> u8 {
+    let l2 = u16::from(i_l) << 1;
+    let r2 = u16::from(i_r) << 1;
+    let dl = l2.saturating_sub(max_r).max(min_r.saturating_sub(l2));
+    let dr = r2.saturating_sub(max_l).max(min_l.saturating_sub(r2));
+    (dl.min(dr) >> 3).min(24) as u8
+}
+
+#[inline]
+fn subpixel_offset(cm: f32, c0: f32, cp: f32, equiangular: bool) -> f32 {
+    if equiangular {
+        let dmax = (cm - c0).max(cp - c0);
+        if dmax > 1e-6 {
+            (0.5 * (cm - cp) / dmax).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        }
+    } else {
+        let denom = 2.0 * (cm - 2.0 * c0 + cp);
+        if denom.abs() > 1e-6 {
+            ((cm - cp) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        }
+    }
+}
+
+fn wta_subpixel_u16_into(
+    agg: &[u16],
+    w: usize,
+    nd: usize,
+    min_disp: usize,
+    equiangular: bool,
+    out: &mut [f32],
+) {
     moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(out, w, |y, out_row| {
         let row_base = y * w * nd;
         for (x, slot) in out_row.iter_mut().enumerate().take(w) {
@@ -757,20 +907,26 @@ fn wta_subpixel_u16_into(agg: &[u16], w: usize, nd: usize, min_disp: usize, out:
             }
             let mut sub = best_d as f32;
             if best_d > 0 && best_d + 1 < nd {
-                let cm = f32::from(slice[best_d - 1]);
-                let c0 = f32::from(slice[best_d]);
-                let cp = f32::from(slice[best_d + 1]);
-                let denom = 2.0 * (cm - 2.0 * c0 + cp);
-                if denom.abs() > 1e-6 {
-                    sub += ((cm - cp) / denom).clamp(-0.5, 0.5);
-                }
+                sub += subpixel_offset(
+                    f32::from(slice[best_d - 1]),
+                    f32::from(slice[best_d]),
+                    f32::from(slice[best_d + 1]),
+                    equiangular,
+                );
             }
             *slot = min_disp as f32 + sub;
         }
     });
 }
 
-fn wta_subpixel_u32_into(agg: &[u32], w: usize, nd: usize, min_disp: usize, out: &mut [f32]) {
+fn wta_subpixel_u32_into(
+    agg: &[u32],
+    w: usize,
+    nd: usize,
+    min_disp: usize,
+    equiangular: bool,
+    out: &mut [f32],
+) {
     moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(out, w, |y, out_row| {
         let row_base = y * w * nd;
         for (x, slot) in out_row.iter_mut().enumerate().take(w) {
@@ -786,33 +942,76 @@ fn wta_subpixel_u32_into(agg: &[u32], w: usize, nd: usize, min_disp: usize, out:
             }
             let mut sub = best_d as f32;
             if best_d > 0 && best_d + 1 < nd {
-                let cm = slice[best_d - 1] as f32;
-                let c0 = slice[best_d] as f32;
-                let cp = slice[best_d + 1] as f32;
-                let denom = 2.0 * (cm - 2.0 * c0 + cp);
-                if denom.abs() > 1e-6 {
-                    sub += ((cm - cp) / denom).clamp(-0.5, 0.5);
-                }
+                sub += subpixel_offset(
+                    slice[best_d - 1] as f32,
+                    slice[best_d] as f32,
+                    slice[best_d + 1] as f32,
+                    equiangular,
+                );
             }
             *slot = min_disp as f32 + sub;
         }
     });
 }
 
+enum CensusSlice<'a> {
+    C5x5(&'a [u32], &'a [u32]),
+    C9x7(&'a [u64], &'a [u64]),
+}
+
+struct BtBounds<'a> {
+    min_l: &'a [u16],
+    max_l: &'a [u16],
+    min_r: &'a [u16],
+    max_r: &'a [u16],
+}
+
 struct CostInputs<'a> {
-    cl: &'a [u32],
-    cr: &'a [u32],
+    census: CensusSlice<'a>,
     left_raw: &'a [u8],
     right_raw: &'a [u8],
+    bt: Option<BtBounds<'a>>,
     w: usize,
     nd: usize,
     min_disp: usize,
     ad_weight: u8,
 }
 
+impl CostInputs<'_> {
+    #[inline]
+    fn fill_cost(&self) -> u8 {
+        let ad_w = self.ad_weight.min(2);
+        let max_c = match self.census {
+            CensusSlice::C5x5(..) => 24u8,
+            CensusSlice::C9x7(..) => 62u8,
+        };
+        max_c.saturating_add(24u8.saturating_mul(ad_w))
+    }
+
+    #[inline]
+    fn ad_term(&self, li_idx: usize, ri_idx: usize, ad_w: u8) -> u8 {
+        if ad_w == 0 {
+            return 0;
+        }
+        let d = if let Some(ref bt) = self.bt {
+            birchfield_tomasi_u8(
+                self.left_raw[li_idx],
+                bt.min_l[li_idx],
+                bt.max_l[li_idx],
+                self.right_raw[ri_idx],
+                bt.min_r[ri_idx],
+                bt.max_r[ri_idx],
+            )
+        } else {
+            (self.left_raw[li_idx].abs_diff(self.right_raw[ri_idx]) / 4).min(24)
+        };
+        d * ad_w
+    }
+}
+
 fn build_cost_left(inputs: &CostInputs<'_>, cost: &mut [u8]) {
     let ad_w = inputs.ad_weight.min(2);
-    let fill = 24u8.saturating_add(24u8.saturating_mul(ad_w));
+    let fill = inputs.fill_cost();
     let row_stride = inputs.w * inputs.nd;
     moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
         cost,
@@ -821,19 +1020,26 @@ fn build_cost_left(inputs: &CostInputs<'_>, cost: &mut [u8]) {
             cost_row.fill(fill);
             let row = y * inputs.w;
             for x in inputs.min_disp..inputs.w {
-                let lv = inputs.cl[row + x];
-                let li = inputs.left_raw[row + x];
+                let lx = row + x;
                 let base = x * inputs.nd;
                 let d_end = inputs.nd.min(x - inputs.min_disp + 1);
-                for d in 0..d_end {
-                    let rx = row + (x - (inputs.min_disp + d));
-                    let census = (lv ^ inputs.cr[rx]).count_ones() as u8;
-                    let ad = if ad_w > 0 {
-                        (li.abs_diff(inputs.right_raw[rx]) / 4).min(24) * ad_w
-                    } else {
-                        0
-                    };
-                    cost_row[base + d] = census + ad;
+                match inputs.census {
+                    CensusSlice::C5x5(cl, cr) => {
+                        let lv = cl[lx];
+                        for d in 0..d_end {
+                            let rx = row + (x - (inputs.min_disp + d));
+                            let census = (lv ^ cr[rx]).count_ones() as u8;
+                            cost_row[base + d] = census + inputs.ad_term(lx, rx, ad_w);
+                        }
+                    }
+                    CensusSlice::C9x7(cl, cr) => {
+                        let lv = cl[lx];
+                        for d in 0..d_end {
+                            let rx = row + (x - (inputs.min_disp + d));
+                            let census = (lv ^ cr[rx]).count_ones() as u8;
+                            cost_row[base + d] = census + inputs.ad_term(lx, rx, ad_w);
+                        }
+                    }
                 }
             }
         },
@@ -842,7 +1048,7 @@ fn build_cost_left(inputs: &CostInputs<'_>, cost: &mut [u8]) {
 
 fn build_cost_right(inputs: &CostInputs<'_>, cost: &mut [u8]) {
     let ad_w = inputs.ad_weight.min(2);
-    let fill = 24u8.saturating_add(24u8.saturating_mul(ad_w));
+    let fill = inputs.fill_cost();
     let row_stride = inputs.w * inputs.nd;
     moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
         cost,
@@ -854,19 +1060,26 @@ fn build_cost_right(inputs: &CostInputs<'_>, cost: &mut [u8]) {
                 if let Some(lx_min) = x.checked_add(inputs.min_disp)
                     && lx_min < inputs.w
                 {
-                    let rv = inputs.cr[row + x];
-                    let ri = inputs.right_raw[row + x];
+                    let rx = row + x;
                     let base = x * inputs.nd;
                     let d_end = inputs.nd.min(inputs.w - lx_min);
-                    for d in 0..d_end {
-                        let lx = row + lx_min + d;
-                        let census = (inputs.cl[lx] ^ rv).count_ones() as u8;
-                        let ad = if ad_w > 0 {
-                            (inputs.left_raw[lx].abs_diff(ri) / 4).min(24) * ad_w
-                        } else {
-                            0
-                        };
-                        cost_row[base + d] = census + ad;
+                    match inputs.census {
+                        CensusSlice::C5x5(cl, cr) => {
+                            let rv = cr[rx];
+                            for d in 0..d_end {
+                                let lx = row + lx_min + d;
+                                let census = (cl[lx] ^ rv).count_ones() as u8;
+                                cost_row[base + d] = census + inputs.ad_term(lx, rx, ad_w);
+                            }
+                        }
+                        CensusSlice::C9x7(cl, cr) => {
+                            let rv = cr[rx];
+                            for d in 0..d_end {
+                                let lx = row + lx_min + d;
+                                let census = (cl[lx] ^ rv).count_ones() as u8;
+                                cost_row[base + d] = census + inputs.ad_term(lx, rx, ad_w);
+                            }
+                        }
                     }
                 }
             }
@@ -874,9 +1087,26 @@ fn build_cost_right(inputs: &CostInputs<'_>, cost: &mut [u8]) {
     );
 }
 
-fn median_filter_3x3_into(src: &[f32], dst: &mut [f32], w: usize, h: usize) {
+fn build_median_weight_lut(sigma_i: f32) -> [f32; 256] {
+    if !sigma_i.is_finite() || sigma_i <= 0.0 {
+        return [1.0; 256];
+    }
+    let inv_s = -1.0 / sigma_i;
+    core::array::from_fn(|diff| ((diff as f32) * inv_s).exp())
+}
+
+fn median_filter_3x3_into(
+    src: &[f32],
+    guide: &[u8],
+    sigma_i: f32,
+    dst: &mut [f32],
+    w: usize,
+    h: usize,
+) {
     let wi = w as isize;
     let hi = h as isize;
+    let use_bilat = sigma_i.is_finite() && sigma_i > 0.0;
+    let lut = build_median_weight_lut(sigma_i);
     moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(dst, w, |y, out_row| {
         let row = y * w;
         for (x, slot) in out_row.iter_mut().enumerate().take(w) {
@@ -885,8 +1115,10 @@ fn median_filter_3x3_into(src: &[f32], dst: &mut [f32], w: usize, h: usize) {
                 *slot = f32::NAN;
                 continue;
             }
-            let mut vals = [0.0_f32; 9];
+            let ic = guide[row + x];
+            let mut vals = [(0.0_f32, 0.0_f32); 9];
             let mut len = 0usize;
+            let mut total_w = 0.0_f32;
             for dy in -1_isize..=1 {
                 let ny = y as isize + dy;
                 if ny < 0 || ny >= hi {
@@ -898,19 +1130,42 @@ fn median_filter_3x3_into(src: &[f32], dst: &mut [f32], w: usize, h: usize) {
                     if nx < 0 || nx >= wi {
                         continue;
                     }
-                    let v = src[nr + nx as usize];
+                    let idx = nr + nx as usize;
+                    let v = src[idx];
                     if v.is_finite() {
+                        let wt = if use_bilat {
+                            lut[usize::from(guide[idx].abs_diff(ic))]
+                        } else {
+                            1.0
+                        };
                         let mut pos = len;
-                        while pos > 0 && vals[pos - 1] > v {
+                        while pos > 0 && vals[pos - 1].0 > v {
                             vals[pos] = vals[pos - 1];
                             pos -= 1;
                         }
-                        vals[pos] = v;
+                        vals[pos] = (v, wt);
+                        total_w += wt;
                         len += 1;
                     }
                 }
             }
-            *slot = if len >= 3 { vals[len / 2] } else { center };
+            if len < 3 {
+                *slot = center;
+            } else if !use_bilat {
+                *slot = vals[len / 2].0;
+            } else {
+                let half = 0.5 * total_w;
+                let mut acc = 0.0_f32;
+                let mut chosen = vals[len / 2].0;
+                for &(v, wt) in &vals[..len] {
+                    acc += wt;
+                    if acc >= half {
+                        chosen = v;
+                        break;
+                    }
+                }
+                *slot = chosen;
+            }
         }
     });
 }
@@ -1017,7 +1272,14 @@ fn solve_sgm_pass(
             adaptive_p2,
         };
         aggregate_8_paths_u16(&ws.cost[..vol], &mut ws.agg_u16[..vol], &mut bufs, params);
-        wta_subpixel_u16_into(&ws.agg_u16[..vol], w, nd, cfg.min_disp, out);
+        wta_subpixel_u16_into(
+            &ws.agg_u16[..vol],
+            w,
+            nd,
+            cfg.min_disp,
+            cfg.subpixel_mode == SgmSubpixelMode::Equiangular,
+            out,
+        );
     } else {
         let lut32 = build_p2_lut_u32(cfg.p1, cfg.p2, cfg.edge_grad_scale);
         let mut bufs = SgmPathBuffersU32 {
@@ -1036,7 +1298,48 @@ fn solve_sgm_pass(
             adaptive_p2,
         };
         aggregate_8_paths_u32(&ws.cost[..vol], &mut ws.agg_u32[..vol], &mut bufs, params);
-        wta_subpixel_u32_into(&ws.agg_u32[..vol], w, nd, cfg.min_disp, out);
+        wta_subpixel_u32_into(
+            &ws.agg_u32[..vol],
+            w,
+            nd,
+            cfg.min_disp,
+            cfg.subpixel_mode == SgmSubpixelMode::Equiangular,
+            out,
+        );
+    }
+}
+
+fn build_sgm_cost_inputs<'a>(
+    ws: &'a SgmWorkspace,
+    left_raw: &'a [u8],
+    right_raw: &'a [u8],
+    cfg: SgmConfig,
+    px_count: usize,
+    w: usize,
+    use_bt: bool,
+) -> CostInputs<'a> {
+    CostInputs {
+        census: if cfg.census_9x7 {
+            CensusSlice::C9x7(&ws.census_l_u64[..px_count], &ws.census_r_u64[..px_count])
+        } else {
+            CensusSlice::C5x5(&ws.census_l[..px_count], &ws.census_r[..px_count])
+        },
+        left_raw,
+        right_raw,
+        bt: if use_bt {
+            Some(BtBounds {
+                min_l: &ws.bt_min_l[..px_count],
+                max_l: &ws.bt_max_l[..px_count],
+                min_r: &ws.bt_min_r[..px_count],
+                max_r: &ws.bt_max_r[..px_count],
+            })
+        } else {
+            None
+        },
+        w,
+        nd: cfg.num_disp,
+        min_disp: cfg.min_disp,
+        ad_weight: cfg.ad_weight,
     }
 }
 
@@ -1069,9 +1372,24 @@ pub fn stereo_sgm_with_workspace(
         return vec![f32::NAN; px_count];
     };
     let use_u16 = cfg.p1 <= 4_000 && cfg.p2 <= 4_000;
-    if !ensure_len(&mut ws.census_l, px_count)
-        || !ensure_len(&mut ws.census_r, px_count)
-        || !ensure_len(&mut ws.cost, vol)
+    let use_bt = cfg.birchfield_tomasi && cfg.ad_weight > 0;
+    if !ensure_len(&mut ws.cost, vol) {
+        return vec![f32::NAN; px_count];
+    }
+    if cfg.census_9x7 {
+        if !ensure_len(&mut ws.census_l_u64, px_count)
+            || !ensure_len(&mut ws.census_r_u64, px_count)
+        {
+            return vec![f32::NAN; px_count];
+        }
+    } else if !ensure_len(&mut ws.census_l, px_count) || !ensure_len(&mut ws.census_r, px_count) {
+        return vec![f32::NAN; px_count];
+    }
+    if use_bt
+        && (!ensure_len(&mut ws.bt_min_l, px_count)
+            || !ensure_len(&mut ws.bt_max_l, px_count)
+            || !ensure_len(&mut ws.bt_min_r, px_count)
+            || !ensure_len(&mut ws.bt_max_r, px_count))
     {
         return vec![f32::NAN; px_count];
     }
@@ -1102,19 +1420,32 @@ pub fn stereo_sgm_with_workspace(
         }
     }
 
-    census_5x5_into(left, &mut ws.census_l[..px_count]);
-    census_5x5_into(right, &mut ws.census_r[..px_count]);
-    let inputs = CostInputs {
-        cl: &ws.census_l[..px_count],
-        cr: &ws.census_r[..px_count],
-        left_raw: left.as_raw(),
-        right_raw: right.as_raw(),
-        w,
-        nd,
-        min_disp: cfg.min_disp,
-        ad_weight: cfg.ad_weight,
-    };
-    build_cost_left(&inputs, &mut ws.cost[..vol]);
+    if cfg.census_9x7 {
+        census_9x7_into(left, &mut ws.census_l_u64[..px_count]);
+        census_9x7_into(right, &mut ws.census_r_u64[..px_count]);
+    } else {
+        census_5x5_into(left, &mut ws.census_l[..px_count]);
+        census_5x5_into(right, &mut ws.census_r[..px_count]);
+    }
+    if use_bt {
+        precompute_bt_bounds_into(
+            left,
+            &mut ws.bt_min_l[..px_count],
+            &mut ws.bt_max_l[..px_count],
+        );
+        precompute_bt_bounds_into(
+            right,
+            &mut ws.bt_min_r[..px_count],
+            &mut ws.bt_max_r[..px_count],
+        );
+    }
+    {
+        let mut cost = core::mem::take(&mut ws.cost);
+        let inputs =
+            build_sgm_cost_inputs(ws, left.as_raw(), right.as_raw(), cfg, px_count, w, use_bt);
+        build_cost_left(&inputs, &mut cost[..vol]);
+        ws.cost = cost;
+    }
 
     let mut disp_l = vec![f32::NAN; px_count];
     solve_sgm_pass(ws, use_u16, cfg, w, h, left.as_raw(), &mut disp_l);
@@ -1124,17 +1455,13 @@ pub fn stereo_sgm_with_workspace(
             disp_l.fill(f32::NAN);
             return disp_l;
         }
-        let inputs_r = CostInputs {
-            cl: &ws.census_l[..px_count],
-            cr: &ws.census_r[..px_count],
-            left_raw: left.as_raw(),
-            right_raw: right.as_raw(),
-            w,
-            nd,
-            min_disp: cfg.min_disp,
-            ad_weight: cfg.ad_weight,
-        };
-        build_cost_right(&inputs_r, &mut ws.cost[..vol]);
+        {
+            let mut cost = core::mem::take(&mut ws.cost);
+            let inputs_r =
+                build_sgm_cost_inputs(ws, left.as_raw(), right.as_raw(), cfg, px_count, w, use_bt);
+            build_cost_right(&inputs_r, &mut cost[..vol]);
+            ws.cost = cost;
+        }
         let mut disp_r = core::mem::take(&mut ws.disp_r);
         solve_sgm_pass(
             ws,
@@ -1172,7 +1499,14 @@ pub fn stereo_sgm_with_workspace(
     }
 
     if cfg.median_filter && ensure_len(&mut ws.median_buf, px_count) {
-        median_filter_3x3_into(&disp_l, &mut ws.median_buf[..px_count], w, h);
+        median_filter_3x3_into(
+            &disp_l,
+            left.as_raw(),
+            cfg.median_sigma_i,
+            &mut ws.median_buf[..px_count],
+            w,
+            h,
+        );
         disp_l.copy_from_slice(&ws.median_buf[..px_count]);
     }
     if cfg.speckle_window > 1 {
@@ -1357,10 +1691,10 @@ mod tests {
         let vol = wu * hu * nd;
         let mut cost = vec![0u8; vol];
         let inputs = CostInputs {
-            cl,
-            cr,
+            census: CensusSlice::C5x5(cl, cr),
             left_raw: li.as_raw(),
             right_raw: ri.as_raw(),
+            bt: None,
             w: wu,
             nd,
             min_disp: 0,
@@ -1628,6 +1962,64 @@ mod tests {
             )
             .len(),
             5
+        );
+    }
+
+    #[test]
+    fn sgm_equiangular_bt_census9x7_and_bilateral_median() {
+        // 1. Equiangular subpixel eliminates pixel-locking bias on V-shaped cost curves.
+        let cm = 1.25_f32;
+        let c0 = 0.25_f32;
+        let cp = 0.75_f32;
+        let eq = subpixel_offset(cm, c0, cp, true);
+        let par = subpixel_offset(cm, c0, cp, false);
+        assert!((eq - 0.25).abs() < 1e-6, "eq={eq}");
+        assert!((eq - 0.25).abs() < (par - 0.25).abs(), "eq={eq} par={par}");
+        // Flat plateau must return 0.0 cleanly.
+        assert!((subpixel_offset(5.0, 5.0, 5.0, true)).abs() < 1e-6);
+
+        // 2. Birchfield-Tomasi is zero when shifted intensity lies within neighbor bracket.
+        let bt = birchfield_tomasi_u8(100, 180, 220, 110, 180, 240);
+        assert_eq!(bt, 0);
+
+        // 3. 9x7 Census is shift-invariant on constant additive brightness offset.
+        let (li, _) = make_sgm_parity_pair(24, 20);
+        let brighter = GrayImage::from_raw(
+            24,
+            20,
+            li.as_raw().iter().map(|&v| v.saturating_add(1)).collect(),
+        )
+        .unwrap();
+        let mut c0_buf = vec![0u64; 24 * 20];
+        let mut c1_buf = vec![0u64; 24 * 20];
+        census_9x7_into(&li, &mut c0_buf);
+        census_9x7_into(&brighter, &mut c1_buf);
+        let exact = c0_buf.iter().zip(&c1_buf).filter(|(a, b)| a == b).count();
+        assert!(exact > 400, "9x7 census shift invariance={exact}/480");
+
+        // 4. Bilateral median preserves foreground disparity at sharp intensity boundary.
+        let (w, h) = (7usize, 7usize);
+        let mut disp = vec![2.0_f32; w * h];
+        let mut guide = vec![40u8; w * h];
+        for y in 0..h {
+            for x in 3..w {
+                disp[y * w + x] = 12.0;
+                guide[y * w + x] = 220;
+            }
+        }
+        let mut dst = vec![0.0_f32; w * h];
+        median_filter_3x3_into(&disp, &guide, 15.0, &mut dst, w, h);
+        // Pixel (3, 3) is on the bright foreground edge: unweighted median would pull toward 2? No,
+        // 6 fg neighbors vs 3 bg, test a corner pixel (3, 3) with only 4 fg vs 5 bg:
+        disp[2 * w + 3] = 2.0;
+        disp[4 * w + 3] = 2.0;
+        guide[2 * w + 3] = 40;
+        guide[4 * w + 3] = 40;
+        median_filter_3x3_into(&disp, &guide, 15.0, &mut dst, w, h);
+        assert!(
+            (dst[3 * w + 3] - 12.0).abs() < 1e-4,
+            "bilateral median blurred edge: {}",
+            dst[3 * w + 3]
         );
     }
 }
