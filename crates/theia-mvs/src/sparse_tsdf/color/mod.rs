@@ -224,7 +224,8 @@ fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
 #[derive(Clone, Copy)]
 struct VertexShadowMeta {
     view_count: u16,
-    /// Relative multi-view luminance spread `(lum_max - lum_min) / lum_max.max(1.0)` in `[0, 1]`.
+    /// Relative noise-aware multi-view luminance spread
+    /// `((lum_max - lum_min - 4.0).max(0.0) / lum_max.max(24.0))` in `[0, 1]`.
     lum_spread: f32,
 }
 
@@ -383,7 +384,11 @@ pub fn color_mesh_vertices_with_config<C: CameraModel<f64> + Sync>(
                 lum_min = lum_min.min(lum);
                 lum_max = lum_max.max(lum);
             }
-            ((lum_max - lum_min) / lum_max.max(1.0)).clamp(0.0, 1.0) as f32
+            // Subtract a modest 8-bit quantization / low-light read-noise deadband (4.0 DN ≈ ±2 DN)
+            // and floor the denominator at 24.0 so very dark vertices (lum <= 10) with small sensor
+            // noise do not saturate `lum_spread` and lose dark-albedo protection, while genuine cast
+            // shadows spanning tens of gray levels still trigger full lift.
+            ((lum_max - lum_min - 4.0).max(0.0) / lum_max.max(24.0)).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
@@ -599,6 +604,83 @@ mod tests {
         assert!(
             l1 > l2 && l2 > l3 && (l3 - l4).abs() < 1e-6,
             "expected smooth view_count progression l1 > l2 > l3 == l4, got ({l1:.1}, {l2:.1}, {l3:.1}, {l4:.1})"
+        );
+    }
+
+    #[test]
+    fn shadow_lift_dark_albedo_noise_immunity_and_occluded_matte() {
+        let cam = Pinhole::try_new(100.0, 100.0, 16.0, 16.0).expect("valid test pinhole");
+        let pose = CameraPose::new(CameraPose::identity().r, Vector3::new(0.0, 0.0, 40.0));
+        let cfg = VertexColorConfig::shadow_aware(0.1, 4.0);
+        let lum = |c: [u8; 3]| -> f64 {
+            0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2])
+        };
+
+        let run_case = |base: i16, noise: i16| -> [u8; 3] {
+            let offsets: [i16; 4] = [-noise, -noise / 2, noise / 2, noise];
+            let imgs: Vec<RgbImage> = offsets
+                .iter()
+                .map(|&d| {
+                    let mut raw = vec![0u8; 32 * 32 * 3];
+                    for y in 0..32 {
+                        for x in 0..32 {
+                            let off = (y * 32 + x) * 3;
+                            let c = if x < 16 {
+                                [210, 200, 190]
+                            } else {
+                                let v = (base + d).clamp(0, 255) as u8;
+                                [v, v, v]
+                            };
+                            raw[off..off + 3].copy_from_slice(&c);
+                        }
+                    }
+                    RgbImage::from_raw(32, 32, raw).expect("valid test rgb")
+                })
+                .collect();
+            let views: Vec<_> = imgs
+                .iter()
+                .map(|rgb| ColorView {
+                    pose,
+                    cam: &cam,
+                    rgb,
+                    depth: None,
+                    depth_dims: (0, 0),
+                })
+                .collect();
+            let mut verts = Vec::new();
+            for i in 0..10 {
+                verts.push([-4.0 + f64::from(i) * 0.2, 0.0, 0.0]);
+            }
+            verts.push([3.0, 0.0, 0.0]);
+            let norms = vec![[0.0, 0.0, -1.0]; verts.len()];
+            color_mesh_vertices_with_config(&verts, &norms, &views, cfg)[10]
+        };
+
+        // ±1..2 DN 8-bit sensor noise on very dark albedo (lum=6, 10) must match clean protection.
+        let clean6 = run_case(6, 0);
+        let noisy6_1 = run_case(6, 1);
+        let noisy6_2 = run_case(6, 2);
+        assert_eq!(noisy6_1, clean6, "±1 DN noise broke lum=6 protection");
+        assert_eq!(noisy6_2, clean6, "±2 DN noise broke lum=6 protection");
+        assert!(
+            lum(noisy6_2) <= 12.0,
+            "lum=6 ±2 DN over-lifted to {:.1}",
+            lum(noisy6_2)
+        );
+
+        let clean10 = run_case(10, 0);
+        let noisy10_2 = run_case(10, 2);
+        assert_eq!(noisy10_2, clean10, "±2 DN noise broke lum=10 protection");
+
+        // Permanently occluded matte surface (spread=0, >=3 views) stays conservatively attenuated.
+        let matte36 = run_case(36, 0);
+        // Genuine cast shadow spanning ±12 DN around the same mean still gets substantially higher lift.
+        let cast36 = run_case(36, 12);
+        assert!(
+            lum(cast36) > lum(matte36) + 12.0,
+            "cast shadow ({:.1}) should lift markedly above uniform dark/occluded matte ({:.1})",
+            lum(cast36),
+            lum(matte36)
         );
     }
 }

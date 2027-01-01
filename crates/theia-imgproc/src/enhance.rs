@@ -1220,10 +1220,10 @@ fn optimize_shadow_params<O: ContrastOptimizer>(
     let baseline = contrast_fitness(proxy_raw, proxy_raw, pw, ph, fit_cfg);
 
     let bounds = [
-        (1.0_f64, 3.6_f64),   // clip_limit
-        (0.50_f64, 1.02_f64), // shadow_gamma
-        (0.0_f64, 0.75_f64),  // clahe_blend
-        (0.0_f64, 0.45_f64),  // retinex_blend
+        (1.0_f64, 3.0_f64), // clip_limit (capped at 3.0 to limit raw-Sobel noise amplification)
+        (0.50_f64, 1.00_f64), // shadow_gamma (<= 1.0 so optimizer never darkens shadows to game lit_drift)
+        (0.0_f64, 1.00_f64), // clahe_blend (full range allows matching standalone CLAHE on shadowed scenes)
+        (0.0_f64, 0.45_f64), // retinex_blend
     ];
     let mut cand_raw = core::mem::take(&mut ws.cand_u8);
     cand_raw.resize(pw * ph, 0);
@@ -1736,6 +1736,44 @@ mod tests {
                     "non-monotonic shadow gamma LUT at g={g}: {w:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn optimizer_never_darkens_shadows_or_caps_clahe_below_unit() {
+        let img = make_shadowed_image(64, 64);
+        let mut ws = EnhanceWorkspace::new();
+        for (_, rep) in [
+            auto_enhance_contrast_with_workspace(
+                &img,
+                GreyWolfOptimizer::default(),
+                ContrastFitnessConfig::default(),
+                7,
+                &mut ws,
+            ),
+            auto_enhance_contrast_with_workspace(
+                &img,
+                BatOptimizer::default(),
+                ContrastFitnessConfig::default(),
+                7,
+                &mut ws,
+            ),
+        ] {
+            assert!(
+                rep.params.shadow_gamma <= 1.0 && rep.params.shadow_gamma >= 0.5,
+                "shadow_gamma out of [0.5, 1.0]: {}",
+                rep.params.shadow_gamma
+            );
+            assert!(
+                rep.params.clip_limit <= 3.0 && rep.params.clip_limit >= 1.0,
+                "clip_limit out of [1.0, 3.0]: {}",
+                rep.params.clip_limit
+            );
+            assert!(
+                (0.0..=1.0).contains(&rep.params.clahe_blend),
+                "clahe_blend out of [0.0, 1.0]: {}",
+                rep.params.clahe_blend
+            );
         }
     }
 }
