@@ -1373,6 +1373,63 @@ fn rec709_lum(c: [u8; 3]) -> f64 {
     0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2])
 }
 
+fn mean_lum(slice: &[[u8; 3]]) -> f64 {
+    slice.iter().copied().map(rec709_lum).sum::<f64>() / slice.len().max(1) as f64
+}
+
+fn load_rgb_png(path: &Path) -> theia::core::RgbImage {
+    let bytes = fs::read(path).expect("read PNG");
+    let rgba = png::decode_rgba(&bytes, PNG_LIMITS).expect("consus-raster PNG decode");
+    let (bw, bh) = rgba.dimensions();
+    let mut rgb = Vec::with_capacity((bw * bh * 3) as usize);
+    for p in rgba.pixels().chunks_exact(4) {
+        rgb.extend_from_slice(&[p[0], p[1], p[2]]);
+    }
+    theia::core::RgbImage::from_raw(bw, bh, rgb).expect("valid RgbImage")
+}
+
+fn build_dolls_noise_images(
+    lit_samples: &[[u8; 3]],
+    dark_samples: &[[u8; 3]],
+    offsets: &[i16],
+) -> Vec<theia::core::RgbImage> {
+    let n_lit = lit_samples.len();
+    let n_dark = dark_samples.len();
+    let img_w = (n_lit + 4 * n_dark) as u32;
+    let put_dn = |dst: &mut [u8], c: [u8; 3], dn: i16| {
+        dst[0] = (i16::from(c[0]) + dn).clamp(0, 255) as u8;
+        dst[1] = (i16::from(c[1]) + dn).clamp(0, 255) as u8;
+        dst[2] = (i16::from(c[2]) + dn).clamp(0, 255) as u8;
+    };
+    offsets
+        .iter()
+        .map(|&d| {
+            let mut raw = vec![0u8; (img_w * 8 * 3) as usize];
+            for y in 0..8usize {
+                let row = y * img_w as usize;
+                for (i, &c) in lit_samples.iter().enumerate() {
+                    raw[(row + i) * 3..(row + i) * 3 + 3].copy_from_slice(&c);
+                }
+                for (i, &c) in dark_samples.iter().enumerate() {
+                    put_dn(&mut raw[(row + n_lit + i) * 3..], c, 0);
+                    put_dn(
+                        &mut raw[(row + n_lit + n_dark + i) * 3..],
+                        c,
+                        d.clamp(-2, 2),
+                    );
+                    put_dn(
+                        &mut raw[(row + n_lit + 2 * n_dark + i) * 3..],
+                        c,
+                        d.clamp(-4, 4),
+                    );
+                    put_dn(&mut raw[(row + n_lit + 3 * n_dark + i) * 3..], c, d);
+                }
+            }
+            theia::core::RgbImage::from_raw(img_w, 8, raw).unwrap()
+        })
+        .collect()
+}
+
 fn sample_dolls_materials(path: &Path) -> (Vec<[u8; 3]>, Vec<[u8; 3]>) {
     let bytes = fs::read(path).expect("read Dolls view1.png");
     let rgba = png::decode_rgba(&bytes, PNG_LIMITS).expect("consus-raster PNG decode");
@@ -1397,7 +1454,6 @@ fn sample_dolls_materials(path: &Path) -> (Vec<[u8; 3]>, Vec<[u8; 3]>) {
 #[test]
 #[ignore = "requires middlebury_2005_dolls in tier2 cache"]
 fn tier2_dolls_multimaterial_dark_albedo_noise() {
-    use theia::core::RgbImage;
     use theia::mvs::{ColorView, VertexColorConfig, color_mesh_vertices_with_config};
 
     let (dark_samples, lit_samples) =
@@ -1408,42 +1464,11 @@ fn tier2_dolls_multimaterial_dark_albedo_noise() {
         dark_samples.len(),
         lit_samples.len()
     );
-    let n_lit = lit_samples.len();
-    let n_dark = dark_samples.len();
-    let img_w = (n_lit + 3 * n_dark) as u32;
+    let (n_lit, n_dark) = (lit_samples.len(), dark_samples.len());
+    let img_w = (n_lit + 4 * n_dark) as u32;
     let cam = Pinhole::try_new(100.0, 100.0, f64::from(img_w) * 0.5, 4.0).unwrap();
     let pose = CameraPose::new(CameraPose::identity().r, Vector3::new(0.0, 0.0, 100.0));
-    let offsets: [i16; 4] = [-12, -6, 6, 12];
-    let imgs: Vec<RgbImage> = offsets
-        .iter()
-        .map(|&d| {
-            let mut raw = vec![0u8; (img_w * 8 * 3) as usize];
-            for y in 0..8usize {
-                for (i, &c) in lit_samples.iter().enumerate() {
-                    let off = (y * img_w as usize + i) * 3;
-                    raw[off..off + 3].copy_from_slice(&c);
-                }
-                for (i, &c) in dark_samples.iter().enumerate() {
-                    let off_clean = (y * img_w as usize + n_lit + i) * 3;
-                    raw[off_clean..off_clean + 3].copy_from_slice(&c);
-                    let dn = d.clamp(-2, 2);
-                    let off = (y * img_w as usize + n_lit + n_dark + i) * 3;
-                    raw[off..off + 3].copy_from_slice(&[
-                        (i16::from(c[0]) + dn).clamp(0, 255) as u8,
-                        (i16::from(c[1]) + dn).clamp(0, 255) as u8,
-                        (i16::from(c[2]) + dn).clamp(0, 255) as u8,
-                    ]);
-                    let off_c = (y * img_w as usize + n_lit + 2 * n_dark + i) * 3;
-                    raw[off_c..off_c + 3].copy_from_slice(&[
-                        (i16::from(c[0]) + d).clamp(0, 255) as u8,
-                        (i16::from(c[1]) + d).clamp(0, 255) as u8,
-                        (i16::from(c[2]) + d).clamp(0, 255) as u8,
-                    ]);
-                }
-            }
-            RgbImage::from_raw(img_w, 8, raw).unwrap()
-        })
-        .collect();
+    let imgs = build_dolls_noise_images(&lit_samples, &dark_samples, &[-12, -6, 6, 12]);
     let views: Vec<_> = imgs
         .iter()
         .map(|rgb| ColorView {
@@ -1464,36 +1489,158 @@ fn tier2_dolls_multimaterial_dark_albedo_noise() {
         &views,
         VertexColorConfig::shadow_aware(0.1, 4.0),
     );
-    let orig_dark_mean: f64 =
-        dark_samples.iter().copied().map(rec709_lum).sum::<f64>() / n_dark as f64;
-    let clean_dark_mean: f64 = out[n_lit..n_lit + n_dark]
-        .iter()
-        .copied()
-        .map(rec709_lum)
-        .sum::<f64>()
-        / n_dark as f64;
-    let noisy_dark_mean: f64 = out[n_lit + n_dark..n_lit + 2 * n_dark]
-        .iter()
-        .copied()
-        .map(rec709_lum)
-        .sum::<f64>()
-        / n_dark as f64;
-    let cast_dark_mean: f64 = out[n_lit + 2 * n_dark..]
-        .iter()
-        .copied()
-        .map(rec709_lum)
-        .sum::<f64>()
-        / n_dark as f64;
+    let orig_dark_mean = mean_lum(&dark_samples);
+    let clean_dark_mean = mean_lum(&out[n_lit..n_lit + n_dark]);
+    let noisy2_dark_mean = mean_lum(&out[n_lit + n_dark..n_lit + 2 * n_dark]);
+    let noisy4_dark_mean = mean_lum(&out[n_lit + 2 * n_dark..n_lit + 3 * n_dark]);
+    let cast_dark_mean = mean_lum(&out[n_lit + 3 * n_dark..]);
     println!(
-        "[tier2 Dolls multi-material dark-albedo n={n_dark}] orig_Y={orig_dark_mean:.2} clean_Y={clean_dark_mean:.2} noisy(±2DN)_Y={noisy_dark_mean:.2} cast(±12DN)_Y={cast_dark_mean:.2} delta={:.2}",
-        cast_dark_mean - noisy_dark_mean
+        "[tier2 Dolls multi-material dark-albedo n={n_dark}] orig_Y={orig_dark_mean:.2} clean_Y={clean_dark_mean:.2} noisy(±2DN)_Y={noisy2_dark_mean:.2} noisy(±4DN)_Y={noisy4_dark_mean:.2} cast(±12DN)_Y={cast_dark_mean:.2} delta={:.2}",
+        cast_dark_mean - noisy4_dark_mean
     );
     assert!(
-        (noisy_dark_mean - clean_dark_mean).abs() < 0.25,
-        "±2 DN noise drifted dark albedo away from clean baseline: clean={clean_dark_mean:.2} noisy={noisy_dark_mean:.2}"
+        (noisy2_dark_mean - clean_dark_mean).abs() < 0.25,
+        "±2 DN noise drifted dark albedo away from clean baseline: clean={clean_dark_mean:.2} noisy2={noisy2_dark_mean:.2}"
     );
     assert!(
-        cast_dark_mean > noisy_dark_mean + 8.0,
-        "expected cast shadow ({cast_dark_mean:.2}) > noisy dark albedo ({noisy_dark_mean:.2}) + 8.0"
+        noisy4_dark_mean < clean_dark_mean + 3.0,
+        "±4 DN high-ISO read noise over-lifted dark albedo: clean={clean_dark_mean:.2} noisy4={noisy4_dark_mean:.2}"
+    );
+    assert!(
+        cast_dark_mean > noisy4_dark_mean + 8.0,
+        "expected cast shadow ({cast_dark_mean:.2}) > ±4 DN noisy dark albedo ({noisy4_dark_mean:.2}) + 8.0"
+    );
+}
+
+#[derive(Default)]
+struct IllumBucket {
+    count: usize,
+    raw_min: f64,
+    raw_max: f64,
+    def_y: f64,
+    q68_y: f64,
+    sh_y: f64,
+    err_def: f64,
+    err_sh: f64,
+}
+
+impl IllumBucket {
+    fn push(&mut self, mn: f64, mx: f64, yd: f64, yq: f64, ys: f64) {
+        self.count += 1;
+        self.raw_min += mn;
+        self.raw_max += mx;
+        self.def_y += yd;
+        self.q68_y += yq;
+        self.sh_y += ys;
+        self.err_def += (yd - mx).abs();
+        self.err_sh += (ys - mx).abs();
+    }
+}
+
+#[test]
+#[ignore = "requires middlebury_2005_dolls_illum in tier2 cache"]
+fn tier2_dolls_real_multi_illumination_shadow_vs_dark_albedo() {
+    use theia::mvs::{ColorView, VertexColorConfig, color_mesh_vertices_with_config};
+
+    let dir = tier2_dir().join("middlebury_2005_dolls_illum");
+    let imgs: Vec<_> = ["illum1_view1.png", "illum2_view1.png", "illum3_view1.png"]
+        .into_iter()
+        .map(|name| load_rgb_png(&dir.join(name)))
+        .collect();
+    let (w, h) = imgs[0].dimensions();
+    assert!(imgs.iter().all(|im| im.dimensions() == (w, h)));
+
+    let cam = Pinhole::try_new(100.0, 100.0, 0.0, 0.0).expect("valid identity pinhole");
+    let pose = CameraPose::new(CameraPose::identity().r, Vector3::new(0.0, 0.0, 100.0));
+    let views: Vec<_> = imgs
+        .iter()
+        .map(|rgb| ColorView {
+            pose,
+            cam: &cam,
+            rgb,
+            depth: None,
+            depth_dims: (0, 0),
+        })
+        .collect();
+
+    let mut verts = Vec::new();
+    let mut raw_stats = Vec::new();
+    for y in (0..h).step_by(2) {
+        for x in (0..w).step_by(2) {
+            verts.push([f64::from(x), f64::from(y), 0.0]);
+            let (mut mn, mut mx) = (f64::INFINITY, 0.0_f64);
+            for im in &imgs {
+                let p = im.pixel(x, y).expect("in-bounds pixel");
+                let yl = rec709_lum([p[0], p[1], p[2]]);
+                mn = mn.min(yl);
+                mx = mx.max(yl);
+            }
+            raw_stats.push((mn, mx));
+        }
+    }
+    let norms = vec![[0.0, 0.0, -1.0]; verts.len()];
+    let out_def =
+        color_mesh_vertices_with_config(&verts, &norms, &views, VertexColorConfig::default());
+    let q68_cfg = VertexColorConfig {
+        shadow_lift: 0.0,
+        ..VertexColorConfig::shadow_aware(0.1, 4.0)
+    };
+    let out_q68 = color_mesh_vertices_with_config(&verts, &norms, &views, q68_cfg);
+    let out_sh = color_mesh_vertices_with_config(
+        &verts,
+        &norms,
+        &views,
+        VertexColorConfig::shadow_aware(0.1, 4.0),
+    );
+
+    let (mut dark, mut cast) = (IllumBucket::default(), IllumBucket::default());
+    for (i, &(mn, mx)) in raw_stats.iter().enumerate() {
+        let (yd, yq, ys) = (
+            rec709_lum(out_def[i]),
+            rec709_lum(out_q68[i]),
+            rec709_lum(out_sh[i]),
+        );
+        if mx <= 30.0 && mx - mn <= 6.0 {
+            dark.push(mn, mx, yd, yq, ys);
+        } else if mn <= 30.0 && mx - mn >= 25.0 {
+            cast.push(mn, mx, yd, yq, ys);
+        }
+    }
+    let (nd, nc) = (dark.count.max(1) as f64, cast.count.max(1) as f64);
+    let (d_sh_m, c_sh_m) = (dark.sh_y / nd, cast.sh_y / nc);
+    println!(
+        "[tier2 Dolls real Illum1..3] n_dark={} (raw={:.2}..{:.2}, def={:.2}, q68={:.2}, shadow_aware={d_sh_m:.2}) | n_cast={} (raw={:.2}..{:.2}, def={:.2}, q68={:.2}, shadow_aware={c_sh_m:.2}, mae_to_max: def={:.2} -> sh={:.2})",
+        dark.count,
+        dark.raw_min / nd,
+        dark.raw_max / nd,
+        dark.def_y / nd,
+        dark.q68_y / nd,
+        cast.count,
+        cast.raw_min / nc,
+        cast.raw_max / nc,
+        cast.def_y / nc,
+        cast.q68_y / nc,
+        cast.err_def / nc,
+        cast.err_sh / nc,
+    );
+    assert!(
+        dark.count >= 32,
+        "expected >=32 real dark-albedo vertices, got {}",
+        dark.count
+    );
+    assert!(
+        cast.count >= 32,
+        "expected >=32 real cast-shadow vertices, got {}",
+        cast.count
+    );
+    assert!(
+        c_sh_m > d_sh_m + 15.0,
+        "cast-shadow mean ({c_sh_m:.2}) should exceed dark-albedo mean ({d_sh_m:.2}) by >15"
+    );
+    assert!(
+        cast.err_sh < cast.err_def,
+        "shadow_aware should recover cast-shadow vertices closer to lit max_Y than default (sh_mae={:.2} vs def_mae={:.2})",
+        cast.err_sh / nc,
+        cast.err_def / nc
     );
 }

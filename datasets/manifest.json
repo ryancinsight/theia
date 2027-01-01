@@ -407,6 +407,28 @@
         }
       ],
       "notes": "Third-resolution 417x370 Bowling1 stereo pair with 1/3-pixel ground-truth disparity disp1.png (bright olive-green bowling ball, light wood pins, white cloth; Y<64 is 0.1%, Y<=30 is 0 — bright-scene identity-gating validation)."
+    },
+    {
+      "id": "middlebury_2005_dolls_illum",
+      "tier": 2,
+      "category": "multiview_illumination",
+      "license": "Academic / Middlebury Stereo 2005",
+      "source_page": "https://vision.middlebury.edu/stereo/data/scenes2005/",
+      "urls": [
+        {
+          "url": "https://vision.middlebury.edu/stereo/data/scenes2005/ThirdSize/Dolls/Illum1/Exp1/view1.png",
+          "filename": "illum1_view1.png"
+        },
+        {
+          "url": "https://vision.middlebury.edu/stereo/data/scenes2005/ThirdSize/Dolls/Illum2/Exp1/view1.png",
+          "filename": "illum2_view1.png"
+        },
+        {
+          "url": "https://vision.middlebury.edu/stereo/data/scenes2005/ThirdSize/Dolls/Illum3/Exp1/view1.png",
+          "filename": "illum3_view1.png"
+        }
+      ],
+      "notes": "Third-resolution 463x370 Dolls view1.png captured under three distinct physical lighting configurations (Illum1..3, Exp1) for real multi-illumination cast-shadow vs dark-albedo validation."
     }
   ]
 }

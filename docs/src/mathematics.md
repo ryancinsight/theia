@@ -89,14 +89,14 @@ $$\underbrace{(U_\lambda - B W_\lambda^{-1} B^\top)}_{S}\,\Delta c = g_c - B W_\
   $\cos^2\theta$ blending, upper-quartile cast-shadow trimming, and
   multi-material chromaticity-preserving linear-light shadow equalization: for
   each observed vertex with $\ge 2$ views, noise-aware relative luminance spread
-  $s = \max(L_{\max} - L_{\min} - 4, 0) / \max(L_{\max}, 24)$ subtracts a
+  $s = \max(L_{\max} - L_{\min} - 4, 0) / \max(L_{\max}, 32)$ subtracts a
   $4\text{ DN}$ ($\approx \pm 2\text{ DN}$) quantization/read-noise deadband and
-  floors the denominator at $24\text{ DN}$ so very dark vertices ($L \le 10$)
-  with minor sensor noise retain dark-albedo protection while transient cast
+  floors the denominator at $32\text{ DN}$ so very dark vertices ($L \le 10$)
+  and high-ISO $\pm 4\text{ DN}$ read noise remain damped while transient cast
   shadows trigger full lift. Lift scales smoothly via
   $L_{\text{eff}} = L \cdot \big(1 - 0.65\,c_v\,(1 - e)\big)$ where
   $c_v \in \{0, 0.5, 1\}$ for $v \in \{1, 2, \ge 3\}$ observing views and
-  $e = 1 - (1 - \mathrm{smoothstep}_{0.04}^{0.15}(s))(1 - \mathrm{smoothstep}_{0.06}^{0.15}(u))$
+  $e = 1 - (1 - \mathrm{smoothstep}_{0.08}^{0.32}(s))(1 - \mathrm{smoothstep}_{0.06}^{0.15}(u))$
   ($u = Y / Y_{90}$), attenuating uniformly near-black dark albedo to
   $0.35\,L$ at $\ge 3$ views without hard $2 \to 3$-view seams while preserving
   full lift on cast shadows/recesses, strict monotonicity in $u$, and exact CIE
@@ -135,9 +135,11 @@ $$\underbrace{(U_\lambda - B W_\lambda^{-1} B^\top)}_{S}\,\Delta c = g_c - B W_\
   shadow-presence-gated shadow recovery
   $\alpha = \operatorname{clamp}((N_{\text{sh}} / N_{\text{fg}}) / 0.20, 0, 1)$,
   a clipping + flat-region noise-amplification penalty
-  (`ContrastFitnessConfig::clip_penalty`, penalizing both newly clipped pixels
-  and excess Sobel gradient on originally smooth pixels with gradient magnitude
-  `< 24`), and a bright-zone fidelity penalty
+  (`ContrastFitnessConfig::clip_penalty`, penalizing newly clipped pixels,
+  excess Sobel gradient, and excess Sobel-scaled half-Laplacian
+  `0.5 * |4c - l - r - t - b|` on originally smooth pixels where Sobel magnitude
+  `< 24` and half-Laplacian `< 24`, catching both smooth blotches and 1-px
+  alternating grain), and a bright-zone fidelity penalty
   (`ContrastFitnessConfig::lit_drift_penalty`, penalizing mean
   $|I_{\text{enh}} - I| / 255$ over well-lit pixels $I \ge \text{shadow\_ceil}$
   weighted by $1 + 7(1 - \alpha)$) over shadow-weighted CLAHE
