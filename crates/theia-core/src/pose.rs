@@ -137,6 +137,30 @@ pub fn so3_log<T: RealField>(r: &FixedMatrix<T, 3, 3>) -> Vector3<T> {
     leto::so3_log(r)
 }
 
+/// Inverse left Jacobian `J_l⁻¹(φ)` of `SO(3)` mapping a small left tangent perturbation `ε`
+/// in `log(exp(ε) · exp(φ)) ≈ φ + J_l⁻¹(φ) · ε`.
+#[must_use]
+pub fn so3_left_jacobian_inv(phi: Vector3<f64>) -> FixedMatrix<f64, 3, 3> {
+    let theta = phi.norm();
+    let k = skew(phi);
+    let k2 = k * k;
+    let coeff = if theta < 1e-4 {
+        // Taylor expansion: 1/12 + θ²/720 + θ⁴/30240
+        let t2 = theta * theta;
+        (1.0 / 12.0) + t2 * (1.0 / 720.0)
+    } else if (core::f64::consts::PI - theta).abs() < 1e-6 {
+        // Near π, θ sin θ → 0 and 1 + cos θ → 0; use half-angle cot(θ/2) = sin(θ/2)/cos? No:
+        // (1 + cos θ)/(2 θ sin θ) = cot(θ/2) / (2 θ), smooth as θ → π with cot(θ/2) → 0.
+        let half = 0.5 * theta;
+        let cot_half = half.cos() / half.sin().max(1e-12);
+        1.0 / (theta * theta) - cot_half / (2.0 * theta)
+    } else {
+        let half = 0.5 * theta;
+        1.0 / (theta * theta) - (half.cos() / half.sin()) / (2.0 * theta)
+    };
+    mat3_identity::<f64>() - k * 0.5 + k2 * coeff
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -200,5 +224,31 @@ mod tests {
         let id = a.compose(&a.inverse());
         assert!(id.rotation_angle_rad(&CameraPose::identity()) < 1e-12);
         assert!(id.t.norm() < 1e-12);
+    }
+
+    #[test]
+    fn so3_left_jacobian_inv_matches_finite_diff() {
+        let eps_val = 1e-7_f64;
+        for phi in [
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(1e-5, -2e-5, 1e-5),
+            Vector3::new(0.3, -0.5, 0.8),
+            Vector3::new(-1.1, 0.7, 0.4),
+            Vector3::new(2.2, -1.0, 0.6),
+        ] {
+            let r0 = so3_exp(phi);
+            let jl_inv = so3_left_jacobian_inv(phi);
+            for col in 0..3 {
+                let mut e = [0.0_f64; 3];
+                e[col] = eps_val;
+                let eps = Vector3::new(e[0], e[1], e[2]);
+                let p_plus = so3_log(&(so3_exp(eps) * r0));
+                let p_minus = so3_log(&(so3_exp(-eps) * r0));
+                let fd = (p_plus - p_minus) * (0.5 / eps_val);
+                let analytic = Vector3::new(jl_inv[(0, col)], jl_inv[(1, col)], jl_inv[(2, col)]);
+                let err = (fd - analytic).norm();
+                assert!(err < 1e-7, "phi={phi:?} col={col} err={err}");
+            }
+        }
     }
 }

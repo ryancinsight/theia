@@ -285,6 +285,8 @@ pub struct DogSiftConfig {
     pub edge_ratio: f32,
     /// Maximum number of features retained (highest contrast first).
     pub max_features: usize,
+    /// Enable Lowe's octave `-1` (`2×` bilinear center-aligned upsampling before octave `0`).
+    pub upsample_2x: bool,
 }
 
 impl Default for DogSiftConfig {
@@ -296,6 +298,7 @@ impl Default for DogSiftConfig {
             contrast_threshold: 0.03,
             edge_ratio: 10.0,
             max_features: 2000,
+            upsample_2x: false,
         }
     }
 }
@@ -438,6 +441,51 @@ fn downsample_half_f32_into(src: &[f32], w: usize, h: usize, dst: &mut Vec<f32>)
         }
     }
     (nw, nh)
+}
+
+fn downsample_avg2_f32_into(src: &[f32], w: usize, h: usize, dst: &mut Vec<f32>) -> (usize, usize) {
+    let nw = w / 2;
+    let nh = h / 2;
+    dst.clear();
+    dst.reserve(nw * nh);
+    for y in 0..nh {
+        let r0 = (y * 2) * w;
+        let r1 = r0 + w;
+        for x in 0..nw {
+            let c = x * 2;
+            dst.push(0.25 * (src[r0 + c] + src[r0 + c + 1] + src[r1 + c] + src[r1 + c + 1]));
+        }
+    }
+    (nw, nh)
+}
+
+fn upsample_2x_bilinear_f32(raw: &[u8], w: usize, h: usize) -> Vec<f32> {
+    let nw = w * 2;
+    let nh = h * 2;
+    let inv255 = 1.0 / 255.0_f32;
+    let mut out = vec![0.0_f32; nw * nh];
+    let w_max = (w - 1) as f32;
+    let h_max = (h - 1) as f32;
+    for y in 0..nh {
+        let sy = ((y as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, h_max);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(h - 1);
+        let fy = sy - y0 as f32;
+        let row_out = y * nw;
+        for x in 0..nw {
+            let sx = ((x as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, w_max);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let fx = sx - x0 as f32;
+            let a = f32::from(raw[y0 * w + x0]);
+            let b = f32::from(raw[y0 * w + x1]);
+            let c = f32::from(raw[y1 * w + x0]);
+            let d = f32::from(raw[y1 * w + x1]);
+            let v = (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c * (1.0 - fx) + d * fx) * fy;
+            out[row_out + x] = v * inv255;
+        }
+    }
+    out
 }
 
 fn solve_3x3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
@@ -658,37 +706,49 @@ pub fn extract_dog_sift<M: MaskPredicate>(
     let k_step = 2.0_f32.powf(1.0 / s_per_oct as f32);
     let edge_thresh = (cfg.edge_ratio + 1.0).powi(2) / cfg.edge_ratio.max(1e-4);
 
-    // Account for assumed camera base blur sigma_n = 0.5 on octave 0.
-    let init_sigma = if cfg.base_sigma > 0.5 {
-        (cfg.base_sigma * cfg.base_sigma - 0.25).max(0.0).sqrt()
+    // Account for assumed camera base blur sigma_n = 0.5 (1.0 after 2x bilinear upsampling).
+    let (init_w, init_h, sigma_n_sq, mut base_plane) = if cfg.upsample_2x {
+        (
+            base_w * 2,
+            base_h * 2,
+            1.0_f32,
+            upsample_2x_bilinear_f32(img.as_raw(), base_w, base_h),
+        )
     } else {
-        cfg.base_sigma
+        (
+            base_w,
+            base_h,
+            0.25_f32,
+            img.as_raw().iter().map(|&v| f32::from(v) / 255.0).collect(),
+        )
     };
-    let mut base_plane: Vec<f32> = img.as_raw().iter().map(|&v| f32::from(v) / 255.0).collect();
-    let mut tmp = Vec::with_capacity(base_w * base_h);
-    let mut oct_input = Vec::with_capacity(base_w * base_h);
+    let init_sigma = (cfg.base_sigma * cfg.base_sigma - sigma_n_sq)
+        .max(0.0)
+        .sqrt();
+    let mut tmp = Vec::with_capacity(init_w * init_h);
+    let mut oct_input = Vec::with_capacity(init_w * init_h);
     blur_separable_f32(
         &base_plane,
-        base_w,
-        base_h,
+        init_w,
+        init_h,
         init_sigma,
         &mut tmp,
         &mut oct_input,
     );
     base_plane.clear();
 
-    let mut cur_w = base_w;
-    let mut cur_h = base_h;
-    let max_oct = if cfg.octaves == 0 { 4 } else { cfg.octaves };
+    let mut cur_w = init_w;
+    let mut cur_h = init_h;
+    let max_oct = if cfg.octaves == 0 { 4 } else { cfg.octaves } + usize::from(cfg.upsample_2x);
     let mut features = Vec::new();
     // Reuse Gaussian and DoG plane buffers across octaves to eliminate repeated heap churn.
     let mut gauss: Vec<Vec<f32>> = (0..n_gauss)
-        .map(|_| Vec::with_capacity(base_w * base_h))
+        .map(|_| Vec::with_capacity(init_w * init_h))
         .collect();
     let mut dogs: Vec<Vec<f32>> = (0..(n_gauss - 1))
-        .map(|_| Vec::with_capacity(base_w * base_h))
+        .map(|_| Vec::with_capacity(init_w * init_h))
         .collect();
-    let mut next_oct_buf = Vec::with_capacity((base_w / 2) * (base_h / 2));
+    let mut next_oct_buf = Vec::with_capacity((init_w / 2) * (init_h / 2));
 
     for oct in 0..max_oct {
         if cur_w < 12 || cur_h < 12 {
@@ -725,7 +785,16 @@ pub fn extract_dog_sift<M: MaskPredicate>(
             );
         }
 
-        let scale_factor = f64::from(1u32 << oct);
+        let scale_factor = if cfg.upsample_2x {
+            if oct == 0 {
+                0.5
+            } else {
+                f64::from(1u32 << (oct - 1))
+            }
+        } else {
+            f64::from(1u32 << oct)
+        };
+        let half_shift = cfg.upsample_2x && oct == 0;
         for si in 1..=s_per_oct {
             let dm = &dogs[si - 1];
             let dc = &dogs[si];
@@ -764,7 +833,7 @@ pub fn extract_dog_sift<M: MaskPredicate>(
                     let mut dx_hat = [0.0_f64; 3];
                     let mut refined_val = f64::from(val);
                     let mut accepted = false;
-                    for _ in 0..3 {
+                    for iter in 0..5 {
                         if rx < 2
                             || ry < 2
                             || rx + 2 >= cur_w as isize
@@ -820,9 +889,24 @@ pub fn extract_dog_sift<M: MaskPredicate>(
                         ) else {
                             break;
                         };
-                        dx_hat = step;
-                        refined_val = c + 0.5 * (gx * step[0] + gy * step[1] + gs * step[2]);
-                        if step[0].abs() < 0.5 && step[1].abs() < 0.5 && step[2].abs() < 0.5 {
+                        let converged =
+                            step[0].abs() < 0.5 && step[1].abs() < 0.5 && step[2].abs() < 0.5;
+                        let final_clamp = iter == 4
+                            && step[0].abs() <= 0.6
+                            && step[1].abs() <= 0.6
+                            && step[2].abs() <= 0.6;
+                        if converged || final_clamp {
+                            dx_hat = if converged {
+                                step
+                            } else {
+                                [
+                                    step[0].clamp(-0.5, 0.5),
+                                    step[1].clamp(-0.5, 0.5),
+                                    step[2].clamp(-0.5, 0.5),
+                                ]
+                            };
+                            refined_val =
+                                c + 0.5 * (gx * dx_hat[0] + gy * dx_hat[1] + gs * dx_hat[2]);
                             // Edge response rejection via 2x2 Hessian trace^2 / det ratio.
                             let det_h = dxx * dyy - dxy * dxy;
                             let tr_h = dxx + dyy;
@@ -834,6 +918,8 @@ pub fn extract_dog_sift<M: MaskPredicate>(
                             }
                             break;
                         }
+                        dx_hat = step;
+                        refined_val = c + 0.5 * (gx * step[0] + gy * step[1] + gs * step[2]);
                         rx += step[0].round() as isize;
                         ry += step[1].round() as isize;
                         rs += step[2].round() as isize;
@@ -841,8 +927,17 @@ pub fn extract_dog_sift<M: MaskPredicate>(
                     if !accepted {
                         continue;
                     }
-                    let kx = (rx as f64 + dx_hat[0]) * scale_factor;
-                    let ky = (ry as f64 + dx_hat[1]) * scale_factor;
+                    let (kx, ky) = if half_shift {
+                        (
+                            (rx as f64 + dx_hat[0] + 0.5) * 0.5 - 0.5,
+                            (ry as f64 + dx_hat[1] + 0.5) * 0.5 - 0.5,
+                        )
+                    } else {
+                        (
+                            (rx as f64 + dx_hat[0]) * scale_factor,
+                            (ry as f64 + dx_hat[1]) * scale_factor,
+                        )
+                    };
                     if !mask.contains(kx, ky, base_w as f64, base_h as f64) {
                         continue;
                     }
@@ -881,8 +976,11 @@ pub fn extract_dog_sift<M: MaskPredicate>(
             }
         }
 
-        let (nw, nh) =
-            downsample_half_f32_into(&gauss[s_per_oct][..n_px], cur_w, cur_h, &mut next_oct_buf);
+        let (nw, nh) = if half_shift {
+            downsample_avg2_f32_into(&gauss[s_per_oct][..n_px], cur_w, cur_h, &mut next_oct_buf)
+        } else {
+            downsample_half_f32_into(&gauss[s_per_oct][..n_px], cur_w, cur_h, &mut next_oct_buf)
+        };
         core::mem::swap(&mut oct_input, &mut next_oct_buf);
         cur_w = nw;
         cur_h = nh;
@@ -979,5 +1077,42 @@ mod dog_sift_tests {
             "step edge should be rejected by Hessian ratio, got {}",
             edge_feats.len()
         );
+    }
+
+    #[test]
+    fn dog_sift_upsample_2x_recovers_subpixel_blob_without_quarter_pixel_bias() {
+        let (w, h) = (64u32, 64u32);
+        let (bx, by, sigma) = (31.3_f64, 27.7_f64, 2.6_f64);
+        let mut raw = vec![0u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let r2 = (f64::from(x) - bx).powi(2) + (f64::from(y) - by).powi(2);
+                let v = 128.0 + 110.0 * (-r2 / (2.0 * sigma * sigma)).exp();
+                raw[(y * w + x) as usize] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        let img = GrayImage::from_raw(w, h, raw).unwrap();
+        for upsample_2x in [false, true] {
+            let feats = extract_dog_sift(
+                &img,
+                DogSiftConfig {
+                    octaves: 2,
+                    contrast_threshold: 0.008,
+                    max_features: 20,
+                    upsample_2x,
+                    ..DogSiftConfig::default()
+                },
+                &FullFrame,
+            );
+            let min_err = feats
+                .iter()
+                .map(|f| (f.keypoint.x - bx).hypot(f.keypoint.y - by))
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                min_err < 0.1,
+                "upsample_2x={upsample_2x} blob err={min_err:.4} px (n={})",
+                feats.len()
+            );
+        }
     }
 }

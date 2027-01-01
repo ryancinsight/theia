@@ -25,10 +25,11 @@ pub use depth_filter::{
 #[cfg(feature = "gpu")]
 pub use gpu::{GpuCameraParams, GpuMvsContext, GpuProjectableCamera, patchmatch_mvs_gpu_or_cpu};
 pub use patchmatch::{
-    PatchMatchConfig, PatchMatchResult, PatchMatchWorkspace, SourceView, patchmatch_mvs,
-    patchmatch_mvs_with_workspace, patchmatch_stereo,
+    GeometricConsistencyConfig, GeometricConsistencyPass, GeometricSourceView, PatchMatchConfig,
+    PatchMatchResult, PatchMatchWorkspace, SourceView, patchmatch_mvs, patchmatch_mvs_geometric,
+    patchmatch_mvs_geometric_with_workspace, patchmatch_mvs_with_workspace, patchmatch_stereo,
 };
-pub use sgm::{SgmConfig, SgmWorkspace, stereo_sgm, stereo_sgm_with_workspace};
+pub use sgm::{SgmConfig, SgmSubpixelMode, SgmWorkspace, stereo_sgm, stereo_sgm_with_workspace};
 pub use sparse_tsdf::{
     ColorView, SparseTsdfConfig, SparseTsdfVolume, clean_mesh_gaia, color_mesh_vertices_occluded,
 };

@@ -1,12 +1,43 @@
 //! Block-hashed sparse TSDF fusion (Nießner et al. `VoxelHashing`, `8×8×8` blocks), `gaia` mesh
 //! cleanup (`retain_largest_component` + `smooth_taubin`), and occlusion-aware vertex coloring.
 
+use core::hash::{BuildHasherDefault, Hasher};
 use gaia::IndexedMesh;
 use gaia::domain::geometry::isosurface::{Interior, MarchingTetrahedra};
 use gaia::domain::mesh::indexed::smooth::TaubinSmoothing;
 use leto::{Point2, Vector3};
 use std::collections::HashMap;
 use theia_core::{CameraModel, CameraPose};
+
+/// Fast deterministic spatial hasher for `[i32; 3]` voxel-block coordinates (zero external crate).
+#[derive(Clone, Debug, Default)]
+struct VoxelCoordHasher(u64);
+
+impl Hasher for VoxelCoordHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0x517C_C1B7_2722_0A95) ^ u64::from(b);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.0 = self.0.wrapping_mul(0x517C_C1B7_2722_0A95) ^ u64::from(i.cast_unsigned());
+    }
+}
+
+type VoxelIndex = HashMap<[i32; 3], u32, BuildHasherDefault<VoxelCoordHasher>>;
 
 const BLOCK_SIDE: usize = 8;
 const BLOCK_VOXELS: usize = BLOCK_SIDE * BLOCK_SIDE * BLOCK_SIDE;
@@ -60,7 +91,8 @@ pub struct SparseTsdfVolume {
     inv_trunc: f64,
     blocks: Vec<VoxelBlock>,
     block_coords: Vec<[i32; 3]>,
-    index: HashMap<[i32; 3], u32>,
+    index: VoxelIndex,
+    touched: Vec<bool>,
 }
 
 impl SparseTsdfVolume {
@@ -88,7 +120,8 @@ impl SparseTsdfVolume {
             inv_trunc: 1.0 / tr,
             blocks: Vec::new(),
             block_coords: Vec::new(),
-            index: HashMap::new(),
+            index: HashMap::default(),
+            touched: Vec::new(),
         }
     }
 
@@ -158,13 +191,15 @@ impl SparseTsdfVolume {
         depth: &[f32],
         w: usize,
         h: usize,
-    ) -> Vec<bool> {
+    ) {
         let inv_r = pose.r.transpose();
         let cam_center = pose.center();
         let block_span_vox = BLOCK_SIDE as i32;
         let trunc = self.cfg.truncation;
         let inv_v = self.inv_voxel;
-        let mut touched = vec![false; self.blocks.len()];
+        let mut touched = core::mem::take(&mut self.touched);
+        touched.clear();
+        touched.resize(self.blocks.len(), false);
         for y in 0..h {
             let yf = y as f64;
             let row = y * w;
@@ -202,7 +237,7 @@ impl SparseTsdfVolume {
                 }
             }
         }
-        touched
+        self.touched = touched;
     }
 
     /// Integrate a calibrated camera Z-depth map with optional camera-frame unit surface normals.
@@ -224,8 +259,8 @@ impl SparseTsdfVolume {
         if w == 0 || h == 0 || depth.len() < w.saturating_mul(h) {
             return;
         }
-        let touched = self.mark_touched_blocks(cam, pose, depth, w, h);
-        if !touched.iter().any(|&flag| flag) {
+        self.mark_touched_blocks(cam, pose, depth, w, h);
+        if !self.touched.iter().any(|&flag| flag) {
             return;
         }
 
@@ -242,7 +277,7 @@ impl SparseTsdfVolume {
         let w_max = f64::from(width - 1);
         let h_max = f64::from(height - 1);
         let block_coords = &self.block_coords;
-        let touched_ref = &touched;
+        let touched_ref = &self.touched;
         let valid_normals = normals.filter(|n| n.len() >= w.saturating_mul(h));
 
         moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
@@ -291,13 +326,17 @@ impl SparseTsdfVolume {
                                     if obs_w > 0.0 {
                                         let sdf = d_obs - pc.z;
                                         if sdf >= -trunc {
-                                            let val = (sdf * inv_trunc).min(1.0) as f32;
+                                            let tsdf_f = (sdf * inv_trunc).min(1.0);
+                                            let prox_w =
+                                                (1.0 - 0.5 * tsdf_f.abs()).max(0.25) as f32;
+                                            let eff_w = obs_w * prox_w;
+                                            let val = tsdf_f as f32;
                                             let idx = y_off + lx;
                                             let w_old = blk.weight[idx];
-                                            let w_sum = w_old + obs_w;
+                                            let w_sum = w_old + eff_w;
                                             let w_new = w_sum.min(max_w);
                                             blk.tsdf[idx] =
-                                                (blk.tsdf[idx] * w_old + val * obs_w) / w_sum;
+                                                (blk.tsdf[idx] * w_old + val * eff_w) / w_sum;
                                             blk.weight[idx] = w_new;
                                         }
                                     }

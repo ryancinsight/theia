@@ -31,7 +31,7 @@ pub use image::{
 };
 pub use loss::{CauchyLoss, HuberLoss, L2Loss, RobustLoss, TukeyLoss};
 pub use mask::{BitmapMask, EllipseMask, FullFrame, MaskPredicate};
-pub use pose::{CameraPose, skew, so3_exp, so3_log};
+pub use pose::{CameraPose, skew, so3_exp, so3_left_jacobian_inv, so3_log};
 pub use ransac::{
     AcRansacConfig, AcRansacResult, DeterministicRng, MinimalSolver, Msac, RansacConfig,
     RansacDomain, RansacResult, ScoringPolicy, StandardRansac, run_ac_ransac, run_ransac,

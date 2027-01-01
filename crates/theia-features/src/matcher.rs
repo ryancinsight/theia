@@ -109,34 +109,53 @@ fn match_descriptors_parallel<D: Sync, M: DescriptorMetric<D>>(
     max_distance: u32,
     ratio: f32,
 ) -> Vec<FeatureMatch> {
+    // Pass 1 (parallel over 4-query blocks, L1 cache-blocked over 64-train tiles):
+    // each train descriptor cache line is reused across 4 queries with bitwise-identical tie-breaking.
+    const Q_BLOCK: usize = 4;
+    const T_BLOCK: usize = 64;
     let ratio_f64 = f64::from(ratio);
     let max_d_u64 = u64::from(max_distance);
     let single_train = train.len() == 1;
-
-    // Pass 1 (parallel over query rows): nearest + second-nearest + Lowe ratio filter.
-    let candidates: Vec<Option<(usize, u32)>> =
-        moirai::map_collect_index_with::<moirai::Adaptive, _, _>(query.len(), |qi| {
-            let qd = &query[qi];
-            let (mut best, mut second, mut best_j) = (u64::MAX, u64::MAX, 0usize);
-            for (ti, td) in train.iter().enumerate() {
-                let d = u64::from(M::distance(qd, td));
-                if d < best {
-                    second = best;
-                    best = d;
-                    best_j = ti;
-                } else if d < second {
-                    second = d;
+    let n_q_blocks = query.len().div_ceil(Q_BLOCK);
+    let mut candidates: Vec<Option<(usize, u32)>> = vec![None; query.len()];
+    moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
+        &mut candidates,
+        Q_BLOCK,
+        |bi, out_slice| {
+            let q_start = bi * Q_BLOCK;
+            let q_len = out_slice.len();
+            let mut best = [u64::MAX; Q_BLOCK];
+            let mut second = [u64::MAX; Q_BLOCK];
+            let mut best_j = [0usize; Q_BLOCK];
+            let mut t_start = 0usize;
+            while t_start < train.len() {
+                let t_end = (t_start + T_BLOCK).min(train.len());
+                for (ti, td) in train[t_start..t_end].iter().enumerate() {
+                    let t_idx = t_start + ti;
+                    for ql in 0..q_len {
+                        let d = u64::from(M::distance(&query[q_start + ql], td));
+                        if d < best[ql] {
+                            second[ql] = best[ql];
+                            best[ql] = d;
+                            best_j[ql] = t_idx;
+                        } else if d < second[ql] {
+                            second[ql] = d;
+                        }
+                    }
+                }
+                t_start = t_end;
+            }
+            for (ql, slot) in out_slice.iter_mut().enumerate() {
+                if best[ql] <= max_d_u64
+                    && (single_train || (best[ql] as f64) < ratio_f64 * (second[ql] as f64))
+                    && let Ok(dist_u32) = u32::try_from(best[ql])
+                {
+                    *slot = Some((best_j[ql], dist_u32));
                 }
             }
-            if best <= max_d_u64
-                && (single_train || (best as f64) < ratio_f64 * (second as f64))
-                && let Ok(dist_u32) = u32::try_from(best)
-            {
-                Some((best_j, dist_u32))
-            } else {
-                None
-            }
-        });
+        },
+    );
+    let _ = n_q_blocks;
 
     // Collapse duplicate `train_idx` candidates to the single best `(dist, query_idx)` per train
     // descriptor BEFORE mutual verification. Prevents an `O(|query|^2)` blowup when `train.len() == 1`

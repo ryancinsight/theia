@@ -14,6 +14,34 @@ pub struct SourceView<'a> {
     pub pose: CameraPose,
 }
 
+/// A source view paired with its pass-1 camera Z-depth map for COLMAP-style 2nd-pass
+/// geometric-consistency `PatchMatch` refinement.
+#[derive(Clone, Copy, Debug)]
+pub struct GeometricSourceView<'a> {
+    /// Source image and pose.
+    pub view: SourceView<'a>,
+    /// Per-pixel Z-depth map aligned with `view.image` (`NaN` or `<= 0` = invalid).
+    pub depth: &'a [f32],
+}
+
+/// Parameters controlling the reprojection-consistency penalty in 2nd-pass geometric `PatchMatch`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeometricConsistencyConfig {
+    /// Penalty weight per pixel of forward-backward reprojection error subtracted from ZNCC.
+    pub weight: f64,
+    /// Truncation cap (pixels) on the reprojection error penalty per source view.
+    pub max_reproj_error: f64,
+}
+
+impl Default for GeometricConsistencyConfig {
+    fn default() -> Self {
+        Self {
+            weight: 0.1,
+            max_reproj_error: 3.0,
+        }
+    }
+}
+
 /// Configuration for slanted-plane `PatchMatch` stereo depth + surface normal estimation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PatchMatchConfig {
@@ -58,6 +86,17 @@ fn build_bilateral_lut(gamma: f64) -> [f64; 256] {
     }
     let inv_gamma = -1.0 / gamma;
     core::array::from_fn(|diff| (diff as f64 * inv_gamma).exp())
+}
+
+/// Input bundle for COLMAP-style 2nd-pass geometric-consistency `PatchMatch` MVS.
+#[derive(Clone, Copy, Debug)]
+pub struct GeometricConsistencyPass<'a> {
+    /// Neighbor views paired with their pass-1 depth maps.
+    pub sources: &'a [GeometricSourceView<'a>],
+    /// Optional pass-1 result for warm-starting hypotheses.
+    pub init: Option<&'a PatchMatchResult>,
+    /// Geometric consistency penalty parameters.
+    pub config: GeometricConsistencyConfig,
 }
 
 /// Output of slanted-plane `PatchMatch` stereo: per-pixel camera Z-depth, unit camera-frame
@@ -128,6 +167,7 @@ fn pixel_seed(base: u64, phase: u64, x: usize, y: usize) -> u64 {
 /// of cache-thrashing scratch allocations.
 struct PreparedSourceView<'a> {
     raw: &'a [u8],
+    depth: Option<&'a [f32]>,
     w: usize,
     h: usize,
     rel_r: FixedMatrix<f64, 3, 3>,
@@ -147,6 +187,8 @@ struct PatchMatchContext<'a, C: CameraModel<f64>> {
     bilateral_lut: [f64; 256],
     use_bilateral: bool,
     min_patch_std: f64,
+    gc_weight: f64,
+    gc_max_reproj: f64,
 }
 
 /// Reference patch center, precomputed statistics, and slanted-plane parameters.
@@ -276,6 +318,82 @@ fn eval_slanted_zncc_single<C: CameraModel<f64>>(
     (denom > 1e-4).then_some((cov / denom).clamp(-1.0, 1.0))
 }
 
+#[inline]
+fn sample_depth_src(depth: &[f32], w: usize, h: usize, x: f64, y: f64) -> Option<f64> {
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || w == 0 || h == 0 {
+        return None;
+    }
+    if x >= (w - 1) as f64 || y >= (h - 1) as f64 {
+        let nx = x.round().clamp(0.0, (w - 1) as f64) as usize;
+        let ny = y.round().clamp(0.0, (h - 1) as f64) as usize;
+        let dn = f64::from(*depth.get(ny * w + nx)?);
+        return (dn.is_finite() && dn > 0.0).then_some(dn);
+    }
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let row0 = y0 * w + x0;
+    let d00 = f64::from(*depth.get(row0)?);
+    let d10 = f64::from(*depth.get(row0 + 1)?);
+    let d01 = f64::from(*depth.get(row0 + w)?);
+    let d11 = f64::from(*depth.get(row0 + w + 1)?);
+    if d00.is_finite()
+        && d00 > 0.0
+        && d10.is_finite()
+        && d10 > 0.0
+        && d01.is_finite()
+        && d01 > 0.0
+        && d11.is_finite()
+        && d11 > 0.0
+    {
+        let fx = x - x0 as f64;
+        let fy = y - y0 as f64;
+        let top = d00 * (1.0 - fx) + d10 * fx;
+        let bot = d01 * (1.0 - fx) + d11 * fx;
+        return Some(top * (1.0 - fy) + bot * fy);
+    }
+    let nx = x.round().clamp(0.0, (w - 1) as f64) as usize;
+    let ny = y.round().clamp(0.0, (h - 1) as f64) as usize;
+    let dn = f64::from(*depth.get(ny * w + nx)?);
+    (dn.is_finite() && dn > 0.0).then_some(dn)
+}
+
+#[inline]
+fn eval_source_score<C: CameraModel<f64>>(
+    ctx: &PatchMatchContext<'_, C>,
+    src: &PreparedSourceView<'_>,
+    query: &PatchPlaneQuery,
+    ray0: Vector3<f64>,
+    z: f64,
+) -> Option<f64> {
+    let photo = eval_slanted_zncc_single(ctx, src, query)?;
+    if ctx.gc_weight <= 0.0 {
+        return Some(photo);
+    }
+    let Some(s_depth) = src.depth else {
+        return Some(photo);
+    };
+    let p_ref = ray0 * z;
+    let p_src = src.rel_r * p_ref + src.rel_t;
+    let err = if let Some(uv_s) = ctx.cam.project(p_src)
+        && let Some(d_s) = sample_depth_src(s_depth, src.w, src.h, uv_s.x, uv_s.y)
+        && let Some(ray_s) = ctx.cam.unproject(uv_s)
+        && ray_s.z > 1e-6
+    {
+        let p_s = ray_s * (d_s / ray_s.z);
+        let p_back = src.rel_r.transpose() * (p_s - src.rel_t);
+        if let Some(uv_b) = ctx.cam.project(p_back) {
+            (uv_b.x - query.cx as f64)
+                .hypot(uv_b.y - query.cy as f64)
+                .min(ctx.gc_max_reproj)
+        } else {
+            ctx.gc_max_reproj
+        }
+    } else {
+        ctx.gc_max_reproj
+    };
+    Some(photo - ctx.gc_weight * err)
+}
+
 /// Evaluate occlusion-robust `N`-view ZNCC score for slanted plane `(z, normal)` at `(cx, cy)`.
 ///
 /// For `N == 1`, returns the exact single-view ZNCC score. For `N >= 2`, aggregates the top
@@ -311,7 +429,7 @@ fn eval_slanted_zncc_multiview<C: CameraModel<f64>>(
     };
 
     if ctx.sources.len() == 1 {
-        return eval_slanted_zncc_single(ctx, &ctx.sources[0], &query);
+        return eval_source_score(ctx, &ctx.sources[0], &query, ray0, z);
     }
 
     // Evaluate occlusion-robust `N`-view ZNCC score for slanted plane `(z, normal)` at `(cx, cy)`.
@@ -320,7 +438,7 @@ fn eval_slanted_zncc_multiview<C: CameraModel<f64>>(
         let mut buf = [0.0_f64; 16];
         let mut len = 0usize;
         for src in &ctx.sources {
-            if let Some(sc) = eval_slanted_zncc_single(ctx, src, &query) {
+            if let Some(sc) = eval_source_score(ctx, src, &query, ray0, z) {
                 buf[len] = sc;
                 len += 1;
             }
@@ -337,7 +455,7 @@ fn eval_slanted_zncc_multiview<C: CameraModel<f64>>(
 
     let mut view_scores = Vec::with_capacity(ctx.sources.len());
     for src in &ctx.sources {
-        if let Some(sc) = eval_slanted_zncc_single(ctx, src, &query) {
+        if let Some(sc) = eval_source_score(ctx, src, &query, ray0, z) {
             view_scores.push(sc);
         }
     }
@@ -406,7 +524,6 @@ pub fn patchmatch_mvs<C: CameraModel<f64> + Sync, M: MaskPredicate + Sync>(
 
 /// Workspace-reusing variant of [`patchmatch_mvs`] eliminating repeated per-view buffer allocation.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicate + Sync>(
     cam: &C,
     ref_img: &GrayImage,
@@ -414,6 +531,102 @@ pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicat
     sources: &[SourceView<'_>],
     mask: &M,
     cfg: PatchMatchConfig,
+    ws: &mut PatchMatchWorkspace,
+) -> PatchMatchResult {
+    let prepared: Vec<PreparedSourceView<'_>> = sources
+        .iter()
+        .map(|sv| {
+            let rel_r = sv.pose.r * ref_pose.r.transpose();
+            let rel_t = sv.pose.t - rel_r * ref_pose.t;
+            PreparedSourceView {
+                raw: sv.image.as_raw(),
+                depth: None,
+                w: sv.image.width() as usize,
+                h: sv.image.height() as usize,
+                rel_r,
+                rel_t,
+            }
+        })
+        .collect();
+    patchmatch_mvs_core(cam, ref_img, prepared, mask, cfg, (None, 0.0, 0.0), ws)
+}
+
+/// COLMAP-style 2nd-pass geometric-consistency `PatchMatch` MVS reusing pass-1 neighbor depths.
+#[must_use]
+pub fn patchmatch_mvs_geometric<C: CameraModel<f64> + Sync, M: MaskPredicate + Sync>(
+    cam: &C,
+    ref_view: SourceView<'_>,
+    pass: GeometricConsistencyPass<'_>,
+    mask: &M,
+    cfg: PatchMatchConfig,
+) -> PatchMatchResult {
+    let mut ws = PatchMatchWorkspace::new();
+    patchmatch_mvs_geometric_with_workspace(cam, ref_view, pass, mask, cfg, &mut ws)
+}
+
+/// Workspace-reusing variant of [`patchmatch_mvs_geometric`].
+#[must_use]
+pub fn patchmatch_mvs_geometric_with_workspace<
+    C: CameraModel<f64> + Sync,
+    M: MaskPredicate + Sync,
+>(
+    cam: &C,
+    ref_view: SourceView<'_>,
+    pass: GeometricConsistencyPass<'_>,
+    mask: &M,
+    cfg: PatchMatchConfig,
+    ws: &mut PatchMatchWorkspace,
+) -> PatchMatchResult {
+    let ref_img = ref_view.image;
+    let ref_pose = &ref_view.pose;
+    let prepared: Vec<PreparedSourceView<'_>> = pass
+        .sources
+        .iter()
+        .map(|gv| {
+            let sv = gv.view;
+            let rel_r = sv.pose.r * ref_pose.r.transpose();
+            let rel_t = sv.pose.t - rel_r * ref_pose.t;
+            let n_px = (sv.image.width() as usize).saturating_mul(sv.image.height() as usize);
+            let depth = (gv.depth.len() >= n_px).then_some(&gv.depth[..n_px]);
+            PreparedSourceView {
+                raw: sv.image.as_raw(),
+                depth,
+                w: sv.image.width() as usize,
+                h: sv.image.height() as usize,
+                rel_r,
+                rel_t,
+            }
+        })
+        .collect();
+    let gc_w = if pass.config.weight.is_finite() && pass.config.weight > 0.0 {
+        pass.config.weight
+    } else {
+        0.0
+    };
+    let gc_max = if pass.config.max_reproj_error.is_finite() && pass.config.max_reproj_error > 0.0 {
+        pass.config.max_reproj_error
+    } else {
+        3.0
+    };
+    patchmatch_mvs_core(
+        cam,
+        ref_img,
+        prepared,
+        mask,
+        cfg,
+        (pass.init, gc_w, gc_max),
+        ws,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn patchmatch_mvs_core<C: CameraModel<f64> + Sync, M: MaskPredicate + Sync>(
+    cam: &C,
+    ref_img: &GrayImage,
+    prepared_sources: Vec<PreparedSourceView<'_>>,
+    mask: &M,
+    cfg: PatchMatchConfig,
+    gc: (Option<&PatchMatchResult>, f64, f64),
     ws: &mut PatchMatchWorkspace,
 ) -> PatchMatchResult {
     const RB_OFFSETS: [(isize, isize); 12] = [
@@ -430,6 +643,7 @@ pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicat
         (0, -5),
         (0, 5),
     ];
+    let (init, gc_weight, gc_max_reproj) = gc;
 
     let w = ref_img.width() as usize;
     let h = ref_img.height() as usize;
@@ -442,7 +656,7 @@ pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicat
     };
     if w < 4
         || h < 4
-        || sources.is_empty()
+        || prepared_sources.is_empty()
         || cfg.patch_radius < 1
         || cfg.iterations == 0
         || !cfg.min_zncc.is_finite()
@@ -529,21 +743,6 @@ pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicat
         }
     }
 
-    let prepared_sources: Vec<PreparedSourceView<'_>> = sources
-        .iter()
-        .map(|sv| {
-            let rel_r = sv.pose.r * ref_pose.r.transpose();
-            let rel_t = sv.pose.t - rel_r * ref_pose.t;
-            PreparedSourceView {
-                raw: sv.image.as_raw(),
-                w: sv.image.width() as usize,
-                h: sv.image.height() as usize,
-                rel_r,
-                rel_t,
-            }
-        })
-        .collect();
-
     let use_bilateral = cfg.bilateral_gamma.is_finite() && cfg.bilateral_gamma > 0.0;
     let ctx = PatchMatchContext {
         cam,
@@ -557,13 +756,16 @@ pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicat
         bilateral_lut: build_bilateral_lut(cfg.bilateral_gamma),
         use_bilateral,
         min_patch_std: min_std,
+        gc_weight,
+        gc_max_reproj,
     };
 
     let depth_span = cfg.max_depth - cfg.min_depth;
     let y_end = h.saturating_sub(rad);
     let x_end = w.saturating_sub(rad);
+    let valid_init = init.filter(|r| r.depth.len() == n_pix && r.normals.len() == n_pix);
 
-    // Parallel deterministic per-pixel random initialization (3 draws per active pixel).
+    // Parallel deterministic per-pixel random initialization (seeded from pass-1 `init` when valid).
     let mut state = core::mem::take(&mut ws.state);
     state.clear();
     state.resize(n_pix, PlaneState::default());
@@ -579,8 +781,30 @@ pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicat
                 if !active[idx] {
                     continue;
                 }
-                let mut rng = DeterministicRng::new(pixel_seed(cfg.seed, 0, x, y));
                 let mut best = PlaneState::default();
+                if let Some(init_res) = valid_init {
+                    let zi = f64::from(init_res.depth[idx]);
+                    let ni = init_res.normals[idx];
+                    if zi.is_finite()
+                        && zi >= cfg.min_depth
+                        && zi <= cfg.max_depth
+                        && ni.iter().all(|c| c.is_finite())
+                    {
+                        let nv = Vector3::new(f64::from(ni[0]), f64::from(ni[1]), f64::from(ni[2]));
+                        let n_len = nv.norm();
+                        if n_len > 1e-6 {
+                            let n_unit = nv * (1.0 / n_len);
+                            if let Some(sc) = eval_slanted_zncc_multiview(&ctx, x, y, zi, n_unit) {
+                                best = PlaneState {
+                                    depth: zi,
+                                    normal: n_unit,
+                                    score: sc,
+                                };
+                            }
+                        }
+                    }
+                }
+                let mut rng = DeterministicRng::new(pixel_seed(cfg.seed, 0, x, y));
                 for _ in 0..3 {
                     let z = cfg.min_depth + rng.next_f64() * depth_span;
                     let n = random_front_normal(&mut rng);
@@ -718,11 +942,12 @@ pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicat
         }
     }
 
+    let min_keep_score = cfg.min_zncc - 0.5 * gc_weight * gc_max_reproj;
     let mut out_depth = vec![f32::NAN; w * h];
     let mut out_normals = vec![[f32::NAN; 3]; w * h];
     let mut out_scores = vec![-1.0_f32; w * h];
     for (i, st) in state.iter().enumerate() {
-        if st.score >= cfg.min_zncc {
+        if st.score >= min_keep_score {
             out_depth[i] = st.depth as f32;
             out_normals[i] = [st.normal.x as f32, st.normal.y as f32, st.normal.z as f32];
             out_scores[i] = st.score as f32;
@@ -1058,6 +1283,7 @@ mod tests {
             ref_stats: &ref_stats,
             sources: vec![PreparedSourceView {
                 raw: &src_raw,
+                depth: None,
                 w,
                 h,
                 rel_r: CameraPose::identity().r,
@@ -1070,6 +1296,8 @@ mod tests {
             bilateral_lut: [1.0; 256],
             use_bilateral: false,
             min_patch_std: 1e-3,
+            gc_weight: 0.0,
+            gc_max_reproj: 0.0,
         };
         let sc = eval_slanted_zncc_multiview(&ctx, 7, 7, 2.0, Vector3::new(0.0, 0.0, -1.0))
             .expect("valid anti-correlated ZNCC");
@@ -1105,6 +1333,7 @@ mod tests {
             ref_stats: &ref_stats,
             sources: vec![PreparedSourceView {
                 raw: &raw,
+                depth: None,
                 w,
                 h,
                 rel_r: CameraPose::identity().r,
@@ -1117,6 +1346,8 @@ mod tests {
             bilateral_lut: [1.0; 256],
             use_bilateral: false,
             min_patch_std: 1e-3,
+            gc_weight: 0.0,
+            gc_max_reproj: 0.0,
         };
         let n = Vector3::new(0.0, 0.995, -0.1).normalize();
         let query = PatchPlaneQuery {
