@@ -1,6 +1,6 @@
 # theia
 
-**theia** (Greek Titan of Sight) is the Atlas Domain repository for 2-D computer
+**theia** (Greek Titan of Sight) is a candidate Atlas domain repository for 2-D computer
 vision, projective camera geometry and calibration, feature extraction and
 matching, optical flow, fiducial markers, Structure-from-Motion (SfM), dense
 stereo / Multi-View Stereo (MVS), and metric device/person localization and 3-D
@@ -17,6 +17,10 @@ Bare `theia` is already taken on crates.io, so the facade crate publishes as
 Full architectural documentation, competitive gap analysis, migration guide,
 mathematics reference, and live measured parity/benchmark reports live in
 [`docs/`](docs/src/SUMMARY.md).
+
+## Atlas registration
+
+[Atlas #1024](https://github.com/ryancinsight/atlas/issues/1024) tracks admission. The [Theia architecture decision](docs/adr/0001-theia-architecture.md) defines the vision boundary. Atlas ADR 0080 remains proposed. Atlas does not yet pin this repository.
 
 ## Atlas Single-Source-of-Truth Reuse
 
@@ -37,7 +41,9 @@ mathematics reference, and live measured parity/benchmark reports live in
 See [ritk / theia / coeus / gaia Boundaries](docs/src/ritk-theia-coeus-boundaries.md)
 for the filter-by-filter ownership matrix (`ritk#1873`).
 
-## Workspace Crates (`v0.1.0`)
+## Workspace Crates
+
+The workspace baseline is 0.1.0. The `theia-mvs` 0.1.1 candidate borrows Gaia connectivity during texture baking and validates mesh and UV indices before use.
 
 - `theia-core` — `Image`/`ImageView`/`ImageViewMut`, `BorderMode`/`Interpolation` ZSTs, `CameraModel<T>` (`Pinhole`, `SimpleRadial`, `BrownConrady`, `KannalaBrandtFisheye`, `DivisionModel`, all with validated `try_new`), generic `CameraPose<T>`/`skew<T>`/`so3_exp<T>`/`so3_log<T>` (delegated to `leto 0.58.0`, defaults `T = f64`), generic `MaskPredicate<T>` (`FullFrame`, `EllipseMask<T>`, `BitmapMask`), `RobustLoss<T>`, deterministic `run_ransac`/`run_ransac_with<T, M, S>` (`StandardRansac`, `Msac`), and A-Contrario NFA `run_ac_ransac` (`AcRansacConfig`, `AcRansacResult`)
 - `theia-imgproc` — bounded EXIF/capture adapter (`parse_optical_exif`, `SensorDatabase::with_common_defaults`, `Photo`, `Photo::read_clamped`, `Photo::focal_estimate_px`, `encode_png_rgb`), Rec. 709 & sRGB/HSV/CIE Lab/YCbCr/YCrCb/Bayer color spaces, monomorphized `resize<P, K>` (`ResampleKernel`: `Nearest`, `Bilinear`, `Bicubic`, `BicubicKeys`, `Area`, `AreaOr<U = Bilinear>`, `Triangle`, `resize_nearest_u8`) & Gaussian pyramid, monomorphized `gradient_3x3<K, B>` (`Sobel3x3`, `Scharr3x3`, `Prewitt3x3`), Gaussian (`gaussian_blur_f32_separable`)/box/Canny/bilateral/median/CLAHE filters, monomorphized `warp_with<P, B, S, C>`/`remap`/`warp_affine`/`warp_perspective` (`Nearest`/`Bilinear`, `LookupMap`/`AffineInv`/`HomographyInv`, plus `*_gray` wrappers), Otsu/`adaptive_threshold_mean`/connected components/convex hull/Douglas–Peucker (delegated to `gaia::domain::geometry::polyline::simplify_polyline`)/Hu moments/Hough lines

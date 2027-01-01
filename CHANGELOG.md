@@ -2,6 +2,13 @@
 
 All notable changes to `theia` are documented in this file.
 
+## theia-mvs 0.1.1
+
+### Fixed
+
+- [patch] Texture baking uses Gaia’s scale-aware triangle predicate. Small back-facing triangles no longer accept samples from the wrong side. Invalid vertex and UV references return numerical errors (#7).
+- [patch] Check raster dimensions and row reference capacity. Borrow Gaia face connectivity, omit copied position and face buffers, and compact the raster in place (#8).
+
 ## [0.1.0] - 2026-12-28
 
 - Initial incremental release implementing Stages 0–6b:
