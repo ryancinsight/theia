@@ -649,17 +649,24 @@ fn apply_shadow_enhance_raw(
     };
     for (i, slot) in out_raw.iter_mut().enumerate().take(n) {
         let u = f32::from(src_raw[i]) * (1.0 / 255.0);
-        // Taper Retinex weight smoothly in bright highlights (u -> 1) so shadows receive full
-        // illumination recovery without amplifying sky/bright-surface noise.
+        let one_minus_u = 1.0 - u;
+        // Shadow-weighted CLAHE and highlight-tapered Retinex weights: shadowed regions receive
+        // full local contrast and illumination recovery while well-lit surfaces and bright skies
+        // preserve natural photometry and cross-view feature stability.
+        let wc_px = if has_clahe {
+            wc * (0.15 + 0.85 * one_minus_u * one_minus_u)
+        } else {
+            0.0
+        };
         let wr_px = if has_retinex {
             wr * (1.0 - 0.65 * u * u)
         } else {
             0.0
         };
-        let wb_px = (1.0 - wc - wr_px).max(0.0);
+        let wb_px = (1.0 - wc_px - wr_px).max(0.0);
         let mut v = f32::from(ws.tmp_u8[i]) * wb_px;
         if has_clahe {
-            v += f32::from(ws.clahe_u8[i]) * wc;
+            v += f32::from(ws.clahe_u8[i]) * wc_px;
         }
         if has_retinex {
             v += f32::from(ws.retinex_u8[i]) * wr_px;
@@ -713,10 +720,13 @@ pub struct ContrastFitnessConfig {
     pub entropy_weight: f64,
     /// Weight on Munteanu–Rosa Sobel edge content.
     pub edge_weight: f64,
-    /// Weight on shadow-zone entropy & local gradient recovery.
+    /// Weight on shadow-zone entropy & local gradient recovery (scaled by shadow presence).
     pub shadow_weight: f64,
     /// Penalty weight against newly clipped highlights/shadows and over-contrast.
     pub clip_penalty: f64,
+    /// Penalty weight against distorting well-lit pixels (`orig >= shadow_ceil`), preventing
+    /// over-enhancement on bright well-exposed scenes.
+    pub lit_drift_penalty: f64,
 }
 
 impl Default for ContrastFitnessConfig {
@@ -728,8 +738,25 @@ impl Default for ContrastFitnessConfig {
             edge_weight: 1.5,
             shadow_weight: 1.4,
             clip_penalty: 3.0,
+            lit_drift_penalty: 1.2,
         }
     }
+}
+
+#[inline]
+fn hist_entropy(hist: &[u32; 256], tot: usize) -> f64 {
+    if tot == 0 {
+        return 0.0;
+    }
+    let inv = 1.0 / tot as f64;
+    let mut h_val = 0.0_f64;
+    for &c in hist {
+        if c > 0 {
+            let p = f64::from(c) * inv;
+            h_val -= p * p.log2();
+        }
+    }
+    h_val
 }
 
 /// Evaluate shadow-aware perceptual contrast fitness (higher is better) of candidate image
@@ -755,6 +782,8 @@ pub fn contrast_fitness(
     let mut sh_hist = [0u32; 256];
     let mut fg_count = 0usize;
     let mut sh_count = 0usize;
+    let mut lit_count = 0usize;
+    let mut lit_drift_sum = 0.0_f64;
     let mut new_clip = 0usize;
     for i in 0..n {
         let orig = original[i];
@@ -767,6 +796,9 @@ pub fn contrast_fitness(
         if orig < cfg.shadow_ceil {
             sh_hist[usize::from(enh)] += 1;
             sh_count += 1;
+        } else {
+            lit_drift_sum += f64::from(enh.abs_diff(orig));
+            lit_count += 1;
         }
         if (enh == 255 && orig < 252)
             || (enh <= cfg.bg_floor && orig > cfg.bg_floor.saturating_add(4))
@@ -777,22 +809,8 @@ pub fn contrast_fitness(
     if fg_count == 0 {
         return 0.0;
     }
-    let entropy = |hist: &[u32; 256], tot: usize| -> f64 {
-        if tot == 0 {
-            return 0.0;
-        }
-        let inv = 1.0 / tot as f64;
-        let mut h_val = 0.0_f64;
-        for &c in hist {
-            if c > 0 {
-                let p = f64::from(c) * inv;
-                h_val -= p * p.log2();
-            }
-        }
-        h_val
-    };
-    let h_fg = entropy(&fg_hist, fg_count);
-    let h_sh = entropy(&sh_hist, sh_count);
+    let h_fg = hist_entropy(&fg_hist, fg_count);
+    let h_sh = hist_entropy(&sh_hist, sh_count);
 
     let mut edge_sum = 0.0_f64;
     let mut edge_cnt = 0usize;
@@ -835,10 +853,18 @@ pub fn contrast_fitness(
         0.0
     };
     let clip_frac = new_clip as f64 / fg_count as f64;
+    let shadow_presence = ((sh_count as f64 / fg_count as f64) / 0.20).clamp(0.0, 1.0);
+    let lit_drift = if lit_count > 0 {
+        (lit_drift_sum / lit_count as f64) / 255.0
+    } else {
+        0.0
+    };
+    let lit_fidelity_mult = 1.0 + 7.0 * (1.0 - shadow_presence);
     cfg.entropy_weight * h_fg
         + cfg.edge_weight * mr_edge
-        + cfg.shadow_weight * (0.5 * h_sh + 0.5 * sh_grad)
+        + cfg.shadow_weight * shadow_presence * (0.5 * h_sh + 0.5 * sh_grad)
         - cfg.clip_penalty * clip_frac * 10.0
+        - cfg.lit_drift_penalty * lit_fidelity_mult * lit_drift * 10.0
 }
 
 /// Result returned by a monomorphized [`ContrastOptimizer`] search.
@@ -1145,9 +1171,9 @@ fn optimize_shadow_params<O: ContrastOptimizer>(
     let baseline = contrast_fitness(proxy_raw, proxy_raw, pw, ph, fit_cfg);
 
     let bounds = [
-        (1.2_f64, 3.6_f64),   // clip_limit
+        (1.0_f64, 3.6_f64),   // clip_limit
         (0.50_f64, 1.02_f64), // shadow_gamma
-        (0.15_f64, 0.75_f64), // clahe_blend
+        (0.0_f64, 0.75_f64),  // clahe_blend
         (0.0_f64, 0.45_f64),  // retinex_blend
     ];
     let mut cand_raw = core::mem::take(&mut ws.cand_u8);
@@ -1456,5 +1482,92 @@ mod tests {
         );
         assert_eq!(a.as_raw(), b.as_raw());
         assert_eq!(ra, rb);
+    }
+
+    #[test]
+    fn bright_well_exposed_scene_avoids_over_enhancement() {
+        // Construct a well-exposed textured scene spanning [104, 232] (0% dark pixels < 96).
+        let (w, h) = (64u32, 64u32);
+        let mut raw = vec![0u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let grad = (x * 112 / w) as i16;
+                let tex = ((x.wrapping_mul(11) ^ y.wrapping_mul(7)) % 25) as i16 - 12;
+                raw[(y * w + x) as usize] = (116 + grad + tex).clamp(104, 232) as u8;
+            }
+        }
+        let bright = GrayImage::from_raw(w, h, raw).expect("valid bright image");
+        let dark_frac = bright.as_raw().iter().filter(|&&v| v < 96).count() as f64
+            / bright.as_raw().len() as f64;
+        assert!(dark_frac < 0.05);
+
+        let mean_abs_diff = |a: &GrayImage, b: &GrayImage| -> f64 {
+            let sum: u64 = a
+                .as_raw()
+                .iter()
+                .zip(b.as_raw())
+                .map(|(&x, &y)| u64::from(x.abs_diff(y)))
+                .sum();
+            sum as f64 / a.as_raw().len() as f64
+        };
+
+        let (gwo_bright, _) = auto_enhance_contrast_with(
+            &bright,
+            GreyWolfOptimizer::default(),
+            ContrastFitnessConfig::default(),
+            7,
+        );
+        let (bat_bright, _) = auto_enhance_contrast_with(
+            &bright,
+            BatOptimizer::default(),
+            ContrastFitnessConfig::default(),
+            7,
+        );
+        let mad_gwo = mean_abs_diff(&bright, &gwo_bright);
+        let mad_bat = mean_abs_diff(&bright, &bat_bright);
+        assert!(
+            mad_gwo < 6.0,
+            "GWO over-enhanced bright well-exposed scene: mean |diff| = {mad_gwo:.2}"
+        );
+        assert!(
+            mad_bat < 6.0,
+            "BAT over-enhanced bright well-exposed scene: mean |diff| = {mad_bat:.2}"
+        );
+
+        // Contrast with a genuinely shadowed scene: both optimizers must still lift dark pixels by > 15 gray levels.
+        let shadowed = make_shadowed_image(64, 64);
+        let mean_left = |img: &GrayImage| -> f64 {
+            let mut s = 0.0;
+            for y in 0..64 {
+                for x in 0..32 {
+                    s += f64::from(img.pixel(x, y).expect("in-bounds pixel")[0]);
+                }
+            }
+            s / (64.0 * 32.0)
+        };
+        let (gwo_sh, _) = auto_enhance_contrast_with(
+            &shadowed,
+            GreyWolfOptimizer::default(),
+            ContrastFitnessConfig::default(),
+            7,
+        );
+        let (bat_sh, _) = auto_enhance_contrast_with(
+            &shadowed,
+            BatOptimizer::default(),
+            ContrastFitnessConfig::default(),
+            7,
+        );
+        assert!(
+            mean_left(&gwo_sh) > mean_left(&shadowed) + 15.0,
+            "GWO under-lifted shadowed image: {:.2} -> {:.2}",
+            mean_left(&shadowed),
+            mean_left(&gwo_sh)
+        );
+        assert!(
+            mean_left(&bat_sh) > mean_left(&shadowed) + 15.0,
+            "BAT under-lifted shadowed image: {:.2} -> {:.2}",
+            mean_left(&shadowed),
+            mean_left(&bat_sh)
+        );
     }
 }

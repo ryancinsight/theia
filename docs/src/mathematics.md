@@ -85,8 +85,16 @@ $$\underbrace{(U_\lambda - B W_\lambda^{-1} B^\top)}_{S}\,\Delta c = g_c - B W_\
   integrates edge-preserving, viewing-angle-weighted signed truncated depth
   residuals in block-hashed `8×8×8` slabs and exports outward-oriented
   `gaia::IndexedMesh` surfaces. Multi-view vertex coloring uses stack-buffered
-  $\cos^2\theta$ blending, cast-shadow quantile trimming, and smooth
-  chromaticity-preserving linear-light shadow equalization.
+  $\cos^2\theta$ blending, upper-quartile cast-shadow trimming, and
+  multi-material chromaticity-preserving linear-light shadow equalization: for
+  each observed vertex with $\ge 2$ views, relative luminance spread
+  $s = (L_{\max} - L_{\min}) / \max(L_{\max}, 1)$ distinguishes transient cast
+  shadows from genuine dark albedo, smoothly attenuating lift to
+  $L_{\text{eff}} = L \cdot (0.35 + 0.65\,e)$ where
+  $e = 1 - (1 - \mathrm{smoothstep}_{0.04}^{0.15}(s))(1 - \mathrm{smoothstep}_{0.06}^{0.15}(u))$
+  for vertices uniformly dark across $\ge 3$ agreeing views ($u = Y / Y_{90}$)
+  while preserving full lift on cast shadows/recesses, strict monotonicity in
+  $u$, and exact CIE chromaticity ratios.
 - **Support Plane (`theia_localize::surface`):** fits the centroid and
   covariance of planar footprints using `leto_ops::symmetric_eigen_jacobi`
   (explicitly bypassing `leto#491` on degenerate/isotropic circular point sets).
@@ -114,6 +122,13 @@ $$\underbrace{(U_\lambda - B W_\lambda^{-1} B^\top)}_{S}\,\Delta c = g_c - B W_\
     velocity updates, pulse-rate local random walk around $x_*$, and
     loudness-gated greedy acceptance.
   Both maximize a shadow-aware perceptual contrast fitness combining foreground
-  Shannon entropy, Munteanu–Rosa Sobel edge richness, shadow-zone local detail
-  recovery, and a clipping penalty, deterministically seeded via Atlas
-  `tyche-core`.
+  Shannon entropy, Munteanu–Rosa Sobel edge richness, foreground
+  shadow-presence-gated shadow recovery
+  $\alpha = \operatorname{clamp}((N_{\text{sh}} / N_{\text{fg}}) / 0.20, 0, 1)$,
+  a clipping penalty, and a bright-zone fidelity penalty
+  (`ContrastFitnessConfig::lit_drift_penalty`, penalizing mean
+  $|I_{\text{enh}} - I| / 255$ over well-lit pixels $I \ge \text{shadow\_ceil}$
+  weighted by $1 + 7(1 - \alpha)$) over shadow-weighted CLAHE
+  ($w_c(u) = w_c(0.15 + 0.85(1-u)^2)$), highlight-tapered Retinex
+  ($w_r(u) = w_r(1 - 0.65 u^2)$), and shadow gamma, deterministically seeded via
+  Atlas `tyche-core`.
