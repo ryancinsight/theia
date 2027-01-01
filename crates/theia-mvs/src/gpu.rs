@@ -1295,7 +1295,8 @@ fn ensure_state_slab(
 #[derive(Default)]
 struct GpuMvsHostScratch {
     cached_rays_key: Option<([u8; 64], usize, usize)>,
-    cached_rays_f64: Vec<Option<[f64; 2]>>,
+    /// Compact 16-byte/pixel `z=1` unprojection ray cache (`[f64::NAN, f64::NAN]` = invalid).
+    cached_rays_f64: Vec<[f64; 2]>,
     rays: Vec<[f32; 4]>,
     ref_packed: Vec<u32>,
     src_packed: Vec<u32>,
@@ -1751,7 +1752,7 @@ impl GpuMvsContext {
         let desired_ray_key = (cam_key_bytes, w, h);
         if *cached_rays_key != Some(desired_ray_key) {
             cached_rays_f64.clear();
-            cached_rays_f64.resize(n_pix, None);
+            cached_rays_f64.resize(n_pix, [f64::NAN, f64::NAN]);
             moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
                 cached_rays_f64,
                 w,
@@ -1765,7 +1766,7 @@ impl GpuMvsContext {
                             && r.z > 1e-6
                         {
                             let inv_z = 1.0 / r.z;
-                            *slot = Some([r.x * inv_z, r.y * inv_z]);
+                            *slot = [r.x * inv_z, r.y * inv_z];
                         }
                     }
                 },
@@ -1779,7 +1780,8 @@ impl GpuMvsContext {
             let row = y * w;
             let y_in = y >= rad && y + rad < h;
             for x in 0..w {
-                if let Some([rx, ry]) = cached_rays_f64[row + x] {
+                let [rx, ry] = cached_rays_f64[row + x];
+                if rx.is_finite() {
                     let active =
                         if y_in && x >= rad && x + rad < w && mask.contains(x as f64, yf, wf, hf) {
                             1.0_f32
@@ -1829,7 +1831,7 @@ impl GpuMvsContext {
                     src_back_uvs.resize(start + sn, [-1e9_f32, -1e9_f32]);
                     let rel_r_t = rel_r.transpose();
                     let same_dims = sw == w && sh == h;
-                    let cached_ref: &[Option<[f64; 2]>] = cached_rays_f64;
+                    let cached_ref: &[[f64; 2]] = cached_rays_f64;
                     moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
                         &mut src_back_uvs[start..start + sn],
                         sw.max(1),
@@ -1842,7 +1844,8 @@ impl GpuMvsContext {
                                     continue;
                                 }
                                 let ray_xy = if same_dims {
-                                    cached_ref[row + sx]
+                                    let r = cached_ref[row + sx];
+                                    r[0].is_finite().then_some(r)
                                 } else {
                                     cam.unproject(Point2::new(sx as f64, yf))
                                         .filter(|r| {

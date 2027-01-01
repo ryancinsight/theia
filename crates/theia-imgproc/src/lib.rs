@@ -31,7 +31,8 @@ pub use enhance::{
     AutoEnhanceReport, BatOptimizer, ContrastFitnessConfig, ContrastOptimizer, EnhanceWorkspace,
     GreyWolfOptimizer, OptimizationResult, RetinexConfig, ShadowEnhanceParams, agcwd_gray,
     agcwd_lut, agcwd_rgb, apply_shadow_enhance_gray, apply_shadow_enhance_rgb,
-    auto_enhance_contrast_with, auto_enhance_rgb_with, contrast_fitness, retinex_msr_gray,
+    auto_enhance_contrast_with, auto_enhance_contrast_with_workspace, auto_enhance_rgb_with,
+    auto_enhance_rgb_with_workspace, contrast_fitness, retinex_msr_gray,
     retinex_msr_gray_with_workspace, retinex_msrcp_rgb,
 };
 pub use filter::{

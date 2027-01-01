@@ -263,12 +263,12 @@ fn box_horiz_pass<B: BorderMode>(
 
 fn box_vert_border_row<B: BorderMode>(
     tmp: &[f32],
-    row_acc: &mut [f32],
+    row_acc: &mut [f64],
     out_row: &mut [u8],
     dims: (usize, usize),
     y: usize,
     half: isize,
-    inv: f32,
+    inv: f64,
 ) {
     let (w, h) = dims;
     row_acc.fill(0.0);
@@ -276,12 +276,12 @@ fn box_vert_border_row<B: BorderMode>(
     for dy in -half..=half {
         if let Some(ry) = B::map_index(yi + dy, h) {
             for (acc, &v) in row_acc.iter_mut().zip(&tmp[ry * w..(ry + 1) * w]) {
-                *acc += v;
+                *acc += f64::from(v);
             }
         }
     }
     for (dst, &acc) in out_row.iter_mut().zip(row_acc.iter()) {
-        *dst = to_u8(acc * inv);
+        *dst = to_u8((acc * inv) as f32);
     }
 }
 
@@ -306,7 +306,7 @@ pub fn box_filter<B: BorderMode>(src: &GrayImage, ksize: usize) -> GrayImage {
     let Ok(half) = isize::try_from(half_u) else {
         return src.clone();
     };
-    let inv = 1.0 / ((k as f32) * (k as f32));
+    let inv = 1.0_f64 / ((k as f64) * (k as f64));
     let mut tmp = Vec::new();
     if tmp.try_reserve_exact(len).is_err() {
         return src.clone();
@@ -316,7 +316,7 @@ pub fn box_filter<B: BorderMode>(src: &GrayImage, ksize: usize) -> GrayImage {
     let Ok(mut out) = GrayImage::try_new(src.width(), src.height()) else {
         return src.clone();
     };
-    let mut row_acc = vec![0.0_f32; w];
+    let mut row_acc = vec![0.0_f64; w];
     let out_raw = out.as_raw_mut();
     let y_inner_start = half_u.min(h);
     let y_inner_end = h.saturating_sub(half_u);
@@ -335,14 +335,14 @@ pub fn box_filter<B: BorderMode>(src: &GrayImage, ksize: usize) -> GrayImage {
         row_acc.fill(0.0);
         for ry in (y_inner_start - half_u)..(y_inner_start - half_u + k) {
             for (acc, &v) in row_acc.iter_mut().zip(&tmp[ry * w..(ry + 1) * w]) {
-                *acc += v;
+                *acc += f64::from(v);
             }
         }
         for (dst, &acc) in out_raw[y_inner_start * w..(y_inner_start + 1) * w]
             .iter_mut()
             .zip(&row_acc)
         {
-            *dst = to_u8(acc * inv);
+            *dst = to_u8((acc * inv) as f32);
         }
         for y in (y_inner_start + 1)..y_inner_end {
             let add_row = &tmp[(y + half_u) * w..(y + half_u + 1) * w];
@@ -353,8 +353,8 @@ pub fn box_filter<B: BorderMode>(src: &GrayImage, ksize: usize) -> GrayImage {
                 .zip(add_row.iter().zip(sub_row.iter()))
                 .zip(out_row.iter_mut())
             {
-                *acc += a - s;
-                *dst = to_u8(*acc * inv);
+                *acc += f64::from(a) - f64::from(s);
+                *dst = to_u8((*acc * inv) as f32);
             }
         }
     }
@@ -1091,13 +1091,20 @@ pub fn clahe_rgb_lab(
             let row_px = y * wu;
             for x in 0..wu {
                 let idx = row_px + x;
+                let off = x * 3;
+                if l_eq[idx] == l_u8[idx] {
+                    let soff = idx * 3;
+                    out_row[off] = raw[soff];
+                    out_row[off + 1] = raw[soff + 1];
+                    out_row[off + 2] = raw[soff + 2];
+                    continue;
+                }
                 let l_new = f64::from(l_eq[idx]) / 2.55;
                 let [r, g, b] = crate::color::lab_to_rgb(
                     l_new,
                     f64::from(lab_buf[idx][1]),
                     f64::from(lab_buf[idx][2]),
                 );
-                let off = x * 3;
                 out_row[off] = to_u8((r * 255.0) as f32);
                 out_row[off + 1] = to_u8((g * 255.0) as f32);
                 out_row[off + 2] = to_u8((b * 255.0) as f32);

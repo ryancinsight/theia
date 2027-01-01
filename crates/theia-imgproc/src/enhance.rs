@@ -26,12 +26,15 @@ fn to_u8(v: f32) -> u8 {
 #[derive(Clone, Debug, Default)]
 pub struct EnhanceWorkspace {
     clahe: ClaheWorkspace,
+    base_f32: Vec<f32>,
     buf_a: Vec<f32>,
     buf_b: Vec<f32>,
+    col_acc: Vec<f64>,
     retinex_acc: Vec<f32>,
     tmp_u8: Vec<u8>,
     clahe_u8: Vec<u8>,
     retinex_u8: Vec<u8>,
+    cand_u8: Vec<u8>,
 }
 
 impl EnhanceWorkspace {
@@ -49,16 +52,17 @@ fn boxes_for_gauss_3(sigma: f32) -> [usize; 3] {
     if !sigma.is_finite() || sigma <= 0.5 {
         return [1, 1, 1];
     }
-    let w_ideal = ((4.0 * sigma * sigma) + 1.0).sqrt();
+    let s = f64::from(sigma.min(16_384.0));
+    let w_ideal = (4.0 * s * s + 1.0).sqrt();
     let mut wl = w_ideal.floor() as usize;
     if wl.is_multiple_of(2) {
         wl = wl.saturating_sub(1);
     }
     wl = wl.max(1);
     let wu = wl + 2;
-    let m_ideal = (12.0 * sigma * sigma - 3.0 * (wl * wl) as f32 - 12.0 * wl as f32 - 9.0)
-        / (-4.0 * wl as f32 - 4.0);
-    let m = (m_ideal.round().clamp(0.0, 3.0)) as usize;
+    let wlf = wl as f64;
+    let m_ideal = (12.0 * s * s - 3.0 * wlf * wlf - 12.0 * wlf - 9.0) / (-4.0 * wlf - 4.0);
+    let m = m_ideal.round().clamp(0.0, 3.0) as usize;
     [
         if m > 0 { wl } else { wu },
         if m > 1 { wl } else { wu },
@@ -72,42 +76,60 @@ fn box_blur_horiz_f32(src: &[f32], dst: &mut [f32], w: usize, radius: usize) {
         return;
     }
     let r = radius.min(w - 1);
-    let inv = 1.0 / (2 * r + 1) as f32;
+    let inv = 1.0_f64 / (2 * r + 1) as f64;
     moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(dst, w, |y, dst_row| {
         let srow = &src[y * w..(y + 1) * w];
-        let first = srow[0];
-        let last = srow[w - 1];
-        let mut acc = first * (r + 1) as f32;
+        let first = f64::from(srow[0]);
+        let last = f64::from(srow[w - 1]);
+        // Window [-r..=r] at x=0 holds r clamped copies of srow[0] plus srow[0..=r].
+        // Pre-fill the 2r elements before srow[r] so adding srow[r] gives exact count 2r + 1.
+        let mut acc = first * (r as f64);
         for &v in &srow[..r] {
-            acc += v;
+            acc += f64::from(v);
         }
         for x in 0..w {
             let right_idx = x + r;
-            let right = if right_idx < w { srow[right_idx] } else { last };
+            let right = if right_idx < w {
+                f64::from(srow[right_idx])
+            } else {
+                last
+            };
             acc += right;
-            dst_row[x] = acc * inv;
-            let left = if x >= r { srow[x - r] } else { first };
+            dst_row[x] = (acc * inv) as f32;
+            let left = if x >= r {
+                f64::from(srow[x - r])
+            } else {
+                first
+            };
             acc -= left;
         }
     });
 }
 
-fn box_blur_vert_f32(src: &[f32], dst: &mut [f32], w: usize, h: usize, radius: usize) {
+fn box_blur_vert_f32(
+    src: &[f32],
+    dst: &mut [f32],
+    w: usize,
+    h: usize,
+    radius: usize,
+    col_acc: &mut Vec<f64>,
+) {
     if radius == 0 || h <= 1 {
         dst.copy_from_slice(src);
         return;
     }
     let r = radius.min(h - 1);
-    let inv = 1.0 / (2 * r + 1) as f32;
-    let mut col_acc = vec![0.0_f32; w];
+    let inv = 1.0_f64 / (2 * r + 1) as f64;
+    col_acc.resize(w, 0.0);
+    let accs = &mut col_acc[..w];
     let first_row = &src[..w];
     let last_row = &src[(h - 1) * w..h * w];
-    for (acc, &v) in col_acc.iter_mut().zip(first_row) {
-        *acc = v * (r + 1) as f32;
+    for (acc, &v) in accs.iter_mut().zip(first_row) {
+        *acc = f64::from(v) * (r as f64);
     }
     for sy in 0..r {
-        for (acc, &v) in col_acc.iter_mut().zip(&src[sy * w..(sy + 1) * w]) {
-            *acc += v;
+        for (acc, &v) in accs.iter_mut().zip(&src[sy * w..(sy + 1) * w]) {
+            *acc += f64::from(v);
         }
     }
     for y in 0..h {
@@ -122,14 +144,14 @@ fn box_blur_vert_f32(src: &[f32], dst: &mut [f32], w: usize, h: usize, radius: u
             first_row
         };
         let out_row = &mut dst[y * w..(y + 1) * w];
-        for ((acc, (&a, &s)), out) in col_acc
+        for ((acc, (&a, &s)), out) in accs
             .iter_mut()
             .zip(add_row.iter().zip(sub_row.iter()))
             .zip(out_row.iter_mut())
         {
-            *acc += a;
-            *out = *acc * inv;
-            *acc -= s;
+            *acc += f64::from(a);
+            *out = (*acc * inv) as f32;
+            *acc -= f64::from(s);
         }
     }
 }
@@ -142,6 +164,7 @@ fn fast_gaussian_f32_into(
     sigma: f32,
     buf_a: &mut Vec<f32>,
     buf_b: &mut Vec<f32>,
+    col_acc: &mut Vec<f64>,
 ) {
     let n = w * h;
     buf_a.resize(n, 0.0);
@@ -153,7 +176,7 @@ fn fast_gaussian_f32_into(
             continue;
         }
         box_blur_horiz_f32(&buf_a[..n], &mut buf_b[..n], w, rad);
-        box_blur_vert_f32(&buf_b[..n], &mut buf_a[..n], w, h, rad);
+        box_blur_vert_f32(&buf_b[..n], &mut buf_a[..n], w, h, rad, col_acc);
     }
 }
 
@@ -184,70 +207,18 @@ impl Default for RetinexConfig {
     }
 }
 
-fn retinex_msr_raw_into(
+/// Compute `(lo_val, hi_val)` quantile stretch bounds using a 1024-bin histogram in `O(N)`.
+fn retinex_quantile_bounds(
+    retinex_acc: &[f32],
     src_raw: &[u8],
-    w: usize,
-    h: usize,
     cfg: RetinexConfig,
-    ws: &mut EnhanceWorkspace,
-    out_raw: &mut [u8],
-) {
-    let n = w * h;
-    if n == 0 {
-        return;
-    }
-    let blend = cfg.blend.clamp(0.0, 1.0);
-    if blend <= 1e-6 {
-        out_raw[..n].copy_from_slice(&src_raw[..n]);
-        return;
-    }
-    ws.retinex_acc.clear();
-    ws.retinex_acc.resize(n, 0.0);
-    let mut base_f32 = vec![0.0_f32; n];
-    for (dst, &v) in base_f32.iter_mut().zip(&src_raw[..n]) {
-        *dst = f32::from(v) + 1.0;
-    }
-    let mut active_scales = 0u32;
-    for &sigma in &cfg.sigmas {
-        if !sigma.is_finite() || sigma <= 0.5 {
-            continue;
-        }
-        fast_gaussian_f32_into(&base_f32, w, h, sigma, &mut ws.buf_a, &mut ws.buf_b);
-        for ((acc, &base), &blurred) in ws.retinex_acc.iter_mut().zip(&base_f32).zip(&ws.buf_a[..n])
-        {
-            *acc += base.ln() - blurred.max(1.0).ln();
-        }
-        active_scales += 1;
-    }
-    if active_scales == 0 {
-        out_raw[..n].copy_from_slice(&src_raw[..n]);
-        return;
-    }
-    let inv_s = 1.0 / active_scales as f32;
-    let mut r_min = f32::INFINITY;
-    let mut r_max = f32::NEG_INFINITY;
-    let mut fg_count = 0usize;
-    for (acc, &orig) in ws.retinex_acc.iter_mut().zip(&src_raw[..n]) {
-        *acc *= inv_s;
-        if orig >= cfg.bg_floor {
-            let v = *acc;
-            if v < r_min {
-                r_min = v;
-            }
-            if v > r_max {
-                r_max = v;
-            }
-            fg_count += 1;
-        }
-    }
-    if fg_count == 0 || !r_min.is_finite() || !r_max.is_finite() || (r_max - r_min) < 1e-6 {
-        out_raw[..n].copy_from_slice(&src_raw[..n]);
-        return;
-    }
-    // 1024-bin quantile stretch (Simplest Color Balance) in O(N) without sorting N floats.
+    r_range: (f32, f32),
+    fg_count: usize,
+) -> (f32, f32) {
+    let (r_min, r_max) = r_range;
     let mut hist = [0u32; 1024];
     let inv_span = 1023.0 / (r_max - r_min);
-    for (&acc, &orig) in ws.retinex_acc.iter().zip(&src_raw[..n]) {
+    for (&acc, &orig) in retinex_acc.iter().zip(src_raw) {
         if orig >= cfg.bg_floor {
             let b = ((acc - r_min) * inv_span).clamp(0.0, 1023.0) as usize;
             hist[b] += 1;
@@ -272,6 +243,83 @@ fn retinex_msr_raw_into(
     }
     let lo_val = r_min + (lo_bin as f32 / 1023.0) * (r_max - r_min);
     let hi_val = r_min + (hi_bin.max(lo_bin + 1) as f32 / 1023.0) * (r_max - r_min);
+    (lo_val, hi_val)
+}
+
+fn retinex_msr_raw_into(
+    src_raw: &[u8],
+    w: usize,
+    h: usize,
+    cfg: RetinexConfig,
+    ws: &mut EnhanceWorkspace,
+    out_raw: &mut [u8],
+) {
+    let n = w * h;
+    if n == 0 {
+        return;
+    }
+    let blend = cfg.blend.clamp(0.0, 1.0);
+    if blend <= 1e-6 {
+        out_raw[..n].copy_from_slice(&src_raw[..n]);
+        return;
+    }
+    ws.retinex_acc.clear();
+    ws.retinex_acc.resize(n, 0.0);
+    ws.base_f32.resize(n, 0.0);
+    for (dst, &v) in ws.base_f32[..n].iter_mut().zip(&src_raw[..n]) {
+        *dst = f32::from(v) + 1.0;
+    }
+    let ln_lut: [f32; 256] = core::array::from_fn(|i| (i as f32 + 1.0).ln());
+    let mut active_scales = 0u32;
+    for &sigma in &cfg.sigmas {
+        if !sigma.is_finite() || sigma <= 0.5 {
+            continue;
+        }
+        fast_gaussian_f32_into(
+            &ws.base_f32[..n],
+            w,
+            h,
+            sigma,
+            &mut ws.buf_a,
+            &mut ws.buf_b,
+            &mut ws.col_acc,
+        );
+        for ((acc, &orig), &blurred) in ws.retinex_acc[..n]
+            .iter_mut()
+            .zip(&src_raw[..n])
+            .zip(&ws.buf_a[..n])
+        {
+            *acc += ln_lut[usize::from(orig)] - blurred.max(1.0).ln();
+        }
+        active_scales += 1;
+    }
+    if active_scales == 0 {
+        out_raw[..n].copy_from_slice(&src_raw[..n]);
+        return;
+    }
+    let inv_s = 1.0 / active_scales as f32;
+    let mut r_min = f32::INFINITY;
+    let mut r_max = f32::NEG_INFINITY;
+    let mut fg_count = 0usize;
+    for (acc, &orig) in ws.retinex_acc[..n].iter_mut().zip(&src_raw[..n]) {
+        *acc *= inv_s;
+        if orig >= cfg.bg_floor {
+            r_min = r_min.min(*acc);
+            r_max = r_max.max(*acc);
+            fg_count += 1;
+        }
+    }
+    if fg_count == 0 || !r_min.is_finite() || !r_max.is_finite() || (r_max - r_min) < 1e-6 {
+        out_raw[..n].copy_from_slice(&src_raw[..n]);
+        return;
+    }
+    let (lo_val, hi_val) = retinex_quantile_bounds(
+        &ws.retinex_acc[..n],
+        &src_raw[..n],
+        cfg,
+        (r_min, r_max),
+        fg_count,
+    );
     let norm_scale = 255.0 / (hi_val - lo_val).max(1e-6);
     let ramp = if cfg.bg_floor > 0 { 8.0_f32 } else { 0.0_f32 };
     for i in 0..n {
@@ -354,6 +402,12 @@ fn remap_rgb_luminance(src: &RgbImage, lum_orig: &[u8], lum_new: &[u8]) -> RgbIm
     let wu = w as usize;
     let sraw = src.as_raw();
     let oraw = out.as_raw_mut();
+    // Exact neutral-axis CIE L* lookup table so gray pixels remap bit-accurately across the full
+    // [0, 255] dynamic range (including deep shadows and lo == 0) while preserving a*, b* chroma.
+    let lstar_lut: [f64; 256] = core::array::from_fn(|v| {
+        let g = v as f64 / 255.0;
+        rgb_to_lab(g, g, g)[0]
+    });
     moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
         oraw,
         wu * 3,
@@ -374,9 +428,8 @@ fn remap_rgb_luminance(src: &RgbImage, lum_orig: &[u8], lum_new: &[u8]) -> RgbIm
                 let g = f64::from(sraw[off + 1]) / 255.0;
                 let b = f64::from(sraw[off + 2]) / 255.0;
                 let lab = rgb_to_lab(r, g, b);
-                // Shift CIE L* proportionally to the luminance gain while keeping chroma intact.
-                let gain = f64::from(ln) / f64::from(lo.max(1));
-                let l_target = (lab[0] * gain.clamp(0.35, 3.0)).clamp(0.0, 100.0);
+                let delta_l = lstar_lut[usize::from(ln)] - lstar_lut[usize::from(lo)];
+                let l_target = (lab[0] + delta_l).clamp(0.0, 100.0);
                 let [nr, ng, nb] = lab_to_rgb(l_target, lab[1], lab[2]);
                 out_row[x * 3] = to_u8((nr * 255.0) as f32);
                 out_row[x * 3 + 1] = to_u8((ng * 255.0) as f32);
@@ -975,6 +1028,9 @@ impl ContrastOptimizer for BatOptimizer {
                 let (lo, hi) = bounds[d];
                 pos[i][d] = lo + rng.next_f64() * (hi - lo);
             }
+            if i == 0 {
+                best_x = pos[0];
+            }
             let f = objective(&pos[i]);
             evals += 1;
             fitness[i] = f;
@@ -991,7 +1047,10 @@ impl ContrastOptimizer for BatOptimizer {
                 let freq = self.freq_min + (self.freq_max - self.freq_min) * rng.next_f64();
                 for d in 0..D {
                     let (lo, hi) = bounds[d];
-                    vel[i][d] += (pos[i][d] - best_x[d]) * freq;
+                    let max_v = 0.5 * (hi - lo).abs();
+                    // Damped attraction toward global best x* prevents boundary blow-up.
+                    vel[i][d] =
+                        (0.7 * vel[i][d] + (best_x[d] - pos[i][d]) * freq).clamp(-max_v, max_v);
                     cand[d] = (pos[i][d] + vel[i][d]).clamp(lo, hi);
                 }
                 if rng.next_f64() > pulse_rate[i] {
@@ -1058,6 +1117,19 @@ fn optimize_shadow_params<O: ContrastOptimizer>(
 ) -> AutoEnhanceReport {
     let w = src.width();
     let h = src.height();
+    if w < 3 || h < 3 || !src.as_raw().iter().any(|&v| v >= fit_cfg.bg_floor) {
+        return AutoEnhanceReport {
+            params: ShadowEnhanceParams {
+                grid_x: grid.0,
+                grid_y: grid.1,
+                bg_floor: fit_cfg.bg_floor,
+                ..ShadowEnhanceParams::default()
+            },
+            baseline_fitness: 0.0,
+            best_fitness: 0.0,
+            evaluations: 0,
+        };
+    }
     let max_side = w.max(h);
     let proxy = if max_side > 160 {
         let scale = 160.0 / f64::from(max_side);
@@ -1078,7 +1150,8 @@ fn optimize_shadow_params<O: ContrastOptimizer>(
         (0.15_f64, 0.75_f64), // clahe_blend
         (0.0_f64, 0.45_f64),  // retinex_blend
     ];
-    let mut cand_raw = vec![0u8; pw * ph];
+    let mut cand_raw = core::mem::take(&mut ws.cand_u8);
+    cand_raw.resize(pw * ph, 0);
     let opt = optimizer.optimize(bounds, seed, |x| {
         let p = decode_shadow_params(x, grid, fit_cfg.bg_floor);
         apply_shadow_enhance_raw(
@@ -1086,10 +1159,11 @@ fn optimize_shadow_params<O: ContrastOptimizer>(
             (proxy.width(), proxy.height()),
             p,
             ws,
-            &mut cand_raw,
+            &mut cand_raw[..pw * ph],
         );
-        contrast_fitness(proxy_raw, &cand_raw, pw, ph, fit_cfg)
+        contrast_fitness(proxy_raw, &cand_raw[..pw * ph], pw, ph, fit_cfg)
     });
+    ws.cand_u8 = cand_raw;
     let params = decode_shadow_params(&opt.best_params, grid, fit_cfg.bg_floor);
     AutoEnhanceReport {
         params,
@@ -1110,11 +1184,24 @@ pub fn auto_enhance_contrast_with<O: ContrastOptimizer>(
     seed: u64,
 ) -> (GrayImage, AutoEnhanceReport) {
     let mut ws = EnhanceWorkspace::new();
-    let report = optimize_shadow_params(src, optimizer, fit_cfg, (8, 8), seed, &mut ws);
+    auto_enhance_contrast_with_workspace(src, optimizer, fit_cfg, seed, &mut ws)
+}
+
+/// Workspace-reusing variant of [`auto_enhance_contrast_with`] eliminating cross-view heap
+/// allocations across multi-view image bursts.
+#[must_use]
+pub fn auto_enhance_contrast_with_workspace<O: ContrastOptimizer>(
+    src: &GrayImage,
+    optimizer: O,
+    fit_cfg: ContrastFitnessConfig,
+    seed: u64,
+    ws: &mut EnhanceWorkspace,
+) -> (GrayImage, AutoEnhanceReport) {
+    let report = optimize_shadow_params(src, optimizer, fit_cfg, (8, 8), seed, ws);
     if report.best_fitness <= report.baseline_fitness {
         return (src.clone(), report);
     }
-    let out = apply_shadow_enhance_gray(src, report.params, &mut ws);
+    let out = apply_shadow_enhance_gray(src, report.params, ws);
     (out, report)
 }
 
@@ -1127,6 +1214,20 @@ pub fn auto_enhance_rgb_with<O: ContrastOptimizer>(
     fit_cfg: ContrastFitnessConfig,
     seed: u64,
 ) -> (RgbImage, AutoEnhanceReport) {
+    let mut ws = EnhanceWorkspace::new();
+    auto_enhance_rgb_with_workspace(src, optimizer, fit_cfg, seed, &mut ws)
+}
+
+/// Workspace-reusing variant of [`auto_enhance_rgb_with`] eliminating cross-view heap
+/// allocations across multi-view RGB image bursts.
+#[must_use]
+pub fn auto_enhance_rgb_with_workspace<O: ContrastOptimizer>(
+    src: &RgbImage,
+    optimizer: O,
+    fit_cfg: ContrastFitnessConfig,
+    seed: u64,
+    ws: &mut EnhanceWorkspace,
+) -> (RgbImage, AutoEnhanceReport) {
     let Ok(gray) = rgb_to_gray_rec709(src) else {
         return (
             src.clone(),
@@ -1138,12 +1239,11 @@ pub fn auto_enhance_rgb_with<O: ContrastOptimizer>(
             },
         );
     };
-    let mut ws = EnhanceWorkspace::new();
-    let report = optimize_shadow_params(&gray, optimizer, fit_cfg, (8, 8), seed, &mut ws);
+    let report = optimize_shadow_params(&gray, optimizer, fit_cfg, (8, 8), seed, ws);
     if report.best_fitness <= report.baseline_fitness {
         return (src.clone(), report);
     }
-    let enh_gray = apply_shadow_enhance_gray(&gray, report.params, &mut ws);
+    let enh_gray = apply_shadow_enhance_gray(&gray, report.params, ws);
     let out = remap_rgb_luminance(src, gray.as_raw(), enh_gray.as_raw());
     (out, report)
 }
@@ -1190,8 +1290,8 @@ mod tests {
             -((x[0] - target[0]).powi(2) + (x[1] - target[1]).powi(2))
         });
         assert!(
-            r_bat.best_fitness > -0.25,
-            "BAT failed to converge: {r_bat:?}"
+            r_bat.best_fitness > -1e-2,
+            "BAT failed to converge tightly: {r_bat:?}"
         );
 
         let shadowed = make_shadowed_image(64, 64);
@@ -1247,5 +1347,114 @@ mod tests {
         let ag = agcwd_gray(&img, 0.5, 12);
         assert_eq!(ag.pixel(0, 0).expect("corner")[0], 0);
         assert!(ag.pixel(32, 32).expect("center")[0] > img.pixel(32, 32).expect("orig center")[0]);
+    }
+
+    #[test]
+    fn fast_gaussian_preserves_dc_and_symmetry_and_rgb_remap_is_neutral_exact() {
+        // DC preservation and exact symmetry for 3-pass sliding-box Gaussian blur.
+        let (w, h) = (33usize, 29usize);
+        let constant = vec![101.0_f32; w * h];
+        let mut buf_a = Vec::new();
+        let mut buf_b = Vec::new();
+        let mut col_acc = Vec::new();
+        for sigma in [1.0_f32, 1.5, 4.0, 15.0, 60.0, 1e12] {
+            fast_gaussian_f32_into(&constant, w, h, sigma, &mut buf_a, &mut buf_b, &mut col_acc);
+            for (idx, &v) in buf_a[..w * h].iter().enumerate() {
+                assert!(
+                    (v - 101.0).abs() < 1e-4,
+                    "DC drift at sigma={sigma} idx={idx}: got {v}"
+                );
+            }
+        }
+        // Symmetric central impulse must produce symmetric blur.
+        let mut impulse = vec![0.0_f32; w * h];
+        impulse[(h / 2) * w + (w / 2)] = 1000.0;
+        fast_gaussian_f32_into(&impulse, w, h, 3.0, &mut buf_a, &mut buf_b, &mut col_acc);
+        for y in 0..h {
+            for x in 0..w {
+                let a = buf_a[y * w + x];
+                let b = buf_a[(h - 1 - y) * w + (w - 1 - x)];
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "asymmetric blur at ({x},{y}): {a} vs {b}"
+                );
+            }
+        }
+
+        // Neutral gray pixels (including 0, deep shadow 10 -> 60, midtone 128 -> 192) must remap
+        // accurately via CIE L* without multiplicative gain truncation.
+        let cases: &[(u8, u8)] = &[(0, 30), (10, 60), (40, 120), (128, 192), (220, 200)];
+        let mut src_rgb = Vec::with_capacity(cases.len() * 3);
+        let mut lum_o = Vec::with_capacity(cases.len());
+        let mut lum_n = Vec::with_capacity(cases.len());
+        for &(lo, ln) in cases {
+            src_rgb.extend_from_slice(&[lo, lo, lo]);
+            lum_o.push(lo);
+            lum_n.push(ln);
+        }
+        let img = RgbImage::from_raw(cases.len() as u32, 1, src_rgb).expect("rgb");
+        let remapped = remap_rgb_luminance(&img, &lum_o, &lum_n);
+        for (i, &(_, ln)) in cases.iter().enumerate() {
+            let p = remapped.pixel(i as u32, 0).expect("pixel");
+            for c in p {
+                assert!(
+                    c.abs_diff(ln) <= 1,
+                    "neutral remap mismatch at case {i}: got {p:?}, expected {ln}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn degenerate_and_non_divisible_images_never_panic_or_waste_work() {
+        let mut ws = EnhanceWorkspace::new();
+        for (w, h, fill) in [
+            (1u32, 1u32, 42u8),
+            (2, 2, 0),
+            (2, 2, 255),
+            (17, 13, 0),
+            (17, 13, 255),
+        ] {
+            let img = GrayImage::from_pixel(w, h, &[fill]).expect("valid");
+            let (out_g, rep_g) = auto_enhance_contrast_with_workspace(
+                &img,
+                GreyWolfOptimizer::default(),
+                ContrastFitnessConfig::default(),
+                11,
+                &mut ws,
+            );
+            assert_eq!(out_g.dimensions(), (w, h));
+            if w < 3 || h < 3 {
+                assert_eq!(rep_g.evaluations, 0);
+            }
+            let (out_b, _) = auto_enhance_contrast_with_workspace(
+                &img,
+                BatOptimizer::default(),
+                ContrastFitnessConfig {
+                    bg_floor: 255,
+                    ..ContrastFitnessConfig::default()
+                },
+                11,
+                &mut ws,
+            );
+            assert_eq!(out_b.dimensions(), (w, h));
+        }
+        // Non-divisible 513x311 shadowed image with workspace reuse matches stateless call.
+        let big = make_shadowed_image(71, 53);
+        let (a, ra) = auto_enhance_contrast_with(
+            &big,
+            GreyWolfOptimizer::default(),
+            ContrastFitnessConfig::default(),
+            19,
+        );
+        let (b, rb) = auto_enhance_contrast_with_workspace(
+            &big,
+            GreyWolfOptimizer::default(),
+            ContrastFitnessConfig::default(),
+            19,
+            &mut ws,
+        );
+        assert_eq!(a.as_raw(), b.as_raw());
+        assert_eq!(ra, rb);
     }
 }
