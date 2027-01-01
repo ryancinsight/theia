@@ -14,6 +14,7 @@ pub mod depth_filter;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod patchmatch;
+pub mod patchmatch_pyramid;
 pub mod sgm;
 pub mod sparse_tsdf;
 pub mod texturing;
@@ -36,6 +37,11 @@ pub use patchmatch::{
     GeometricConsistencyConfig, GeometricConsistencyPass, GeometricSourceView, PatchMatchConfig,
     PatchMatchResult, PatchMatchWorkspace, SourceView, patchmatch_mvs, patchmatch_mvs_geometric,
     patchmatch_mvs_geometric_with_workspace, patchmatch_mvs_with_workspace, patchmatch_stereo,
+};
+pub use patchmatch_pyramid::{
+    PyramidPatchMatchConfig, PyramidPatchMatchWorkspace, ScaledCamera, ScaledMask,
+    patchmatch_mvs_pyramid, patchmatch_mvs_pyramid_with_workspace,
+    upsample_patchmatch_plane_projected,
 };
 pub use sgm::{
     SgmConfig, SgmEdgeMode, SgmSubpixelMode, SgmWorkspace, stereo_sgm, stereo_sgm_with_workspace,

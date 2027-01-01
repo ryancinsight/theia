@@ -518,18 +518,11 @@ pub fn patchmatch_mvs<C: CameraModel<f64> + Sync, M: MaskPredicate + Sync>(
     patchmatch_mvs_with_workspace(cam, ref_img, ref_pose, sources, mask, cfg, &mut ws)
 }
 
-/// Workspace-reusing variant of [`patchmatch_mvs`] eliminating repeated per-view buffer allocation.
-#[must_use]
-pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicate + Sync>(
-    cam: &C,
-    ref_img: &GrayImage,
+fn prepare_source_views<'a>(
     ref_pose: &CameraPose,
-    sources: &[SourceView<'_>],
-    mask: &M,
-    cfg: PatchMatchConfig,
-    ws: &mut PatchMatchWorkspace,
-) -> PatchMatchResult {
-    let prepared: Vec<PreparedSourceView<'_>> = sources
+    sources: &'a [SourceView<'a>],
+) -> Vec<PreparedSourceView<'a>> {
+    sources
         .iter()
         .map(|sv| {
             let rel_r = sv.pose.r * ref_pose.r.transpose();
@@ -544,8 +537,47 @@ pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicat
                 rel_t,
             }
         })
-        .collect();
+        .collect()
+}
+
+/// Workspace-reusing variant of [`patchmatch_mvs`] eliminating repeated per-view buffer allocation.
+#[must_use]
+pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicate + Sync>(
+    cam: &C,
+    ref_img: &GrayImage,
+    ref_pose: &CameraPose,
+    sources: &[SourceView<'_>],
+    mask: &M,
+    cfg: PatchMatchConfig,
+    ws: &mut PatchMatchWorkspace,
+) -> PatchMatchResult {
+    let prepared = prepare_source_views(ref_pose, sources);
     patchmatch_mvs_core(cam, ref_img, prepared, mask, cfg, (None, 0.0, 0.0), ws)
+}
+
+/// Internal entry point seeding photometric `PatchMatch` MVS from an optional warm-start hypothesis.
+pub(crate) fn patchmatch_mvs_with_init_workspace<
+    C: CameraModel<f64> + Sync,
+    M: MaskPredicate + Sync,
+>(
+    cam: &C,
+    ref_view: SourceView<'_>,
+    sources: &[SourceView<'_>],
+    mask: &M,
+    cfg: PatchMatchConfig,
+    init: Option<&PatchMatchResult>,
+    ws: &mut PatchMatchWorkspace,
+) -> PatchMatchResult {
+    let prepared = prepare_source_views(&ref_view.pose, sources);
+    patchmatch_mvs_core(
+        cam,
+        ref_view.image,
+        prepared,
+        mask,
+        cfg,
+        (init, 0.0, 0.0),
+        ws,
+    )
 }
 
 /// COLMAP-style 2nd-pass geometric-consistency `PatchMatch` MVS reusing pass-1 neighbor depths.

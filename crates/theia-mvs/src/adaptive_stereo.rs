@@ -943,7 +943,7 @@ pub struct HierarchicalSgmResult {
     pub scale_used: Vec<u8>,
 }
 
-fn downsample_2x_gray(src: &GrayImage) -> GrayImage {
+pub(crate) fn downsample_2x_gray(src: &GrayImage) -> GrayImage {
     let sw = src.width() as usize;
     let sh = src.height() as usize;
     let dw = sw.div_ceil(2).max(1);

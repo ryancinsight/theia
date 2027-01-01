@@ -108,6 +108,17 @@ $$\underbrace{(U_\lambda - B W_\lambda^{-1} B^\top)}_{S}\,\Delta c = g_c - B W_\
   variance culling, cached `f64` unprojection rays, and Pass-2 host-precomputed
   source-to-reference back-projection UV maps for forward–backward reprojection
   consistency.
+- **Coarse-to-Fine Pyramid PatchMatch MVS (`theia_mvs::patchmatch_pyramid`, ACMH/ACMM style):**
+  wraps any nonlinear [`CameraModel<f64>`] via pixel-center-aligned
+  [`ScaledCamera`] ($u_c = (u_f + 0.5)/s_x - 0.5$, $v_c = (v_f + 0.5)/s_y - 0.5$,
+  exact algebraic inverse with Jacobian scaled by $\operatorname{diag}(s_x^{-1}, s_y^{-1})$),
+  solves slanted-plane `PatchMatch` from coarsest to finest level ($L \in \{1, 2, 3\}$),
+  and upsamples hypotheses via exact 3-D plane projection selecting the
+  highest-ZNCC valid coarse neighbor in the $2\times 2$ footprint:
+  $$d_{\text{plane}} = z_c (n_c \cdot r_c), \qquad z_f = \frac{d_{\text{plane}}}{n_c \cdot r_f}$$
+  (preserving exact slanted planes across arbitrary lens distortions), with
+  opt-in ZNCC-gated coarse fallback (`coarse_fallback_zncc: None` by default so
+  unmasked noisy backdrops stay clean in Pass 1; e.g. `Some(0.65)` when masked).
 - **TSDF Fusion & Shadow-Aware Vertex Coloring (`theia_mvs::sparse_tsdf`):**
   integrates edge-preserving, viewing-angle-weighted signed truncated depth
   residuals in block-hashed `8×8×8` slabs and exports outward-oriented
