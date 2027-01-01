@@ -74,16 +74,23 @@ mod tests {
             equivalent: Some(mm(27.0)),
         };
         for (w, h) in [(1152, 864), (864, 1152)] {
-            let px = prior.estimate(w, h, Some(mm(6.4))).unwrap();
+            let px = prior
+                .estimate(w, h, Some(mm(6.4)))
+                .expect("explicit sensor width");
             assert!((px - 815.4).abs() < 1e-10);
             for span in [None, Some(mm(0.0)), Some(mm(f64::NAN)), Some(mm(-5.0))] {
-                assert!((prior.estimate(w, h, span).unwrap() - 864.0).abs() < 1e-10);
+                assert!(
+                    (prior.estimate(w, h, span).expect("equivalent fallback") - 864.0).abs()
+                        < 1e-10
+                );
             }
             let unknown = FocalPrior {
                 focal: None,
                 equivalent: Some(mm(f64::INFINITY)),
             };
-            assert!((unknown.estimate(w, h, None).unwrap() - 921.6).abs() < 1e-10);
+            assert!(
+                (unknown.estimate(w, h, None).expect("default fallback") - 921.6).abs() < 1e-10
+            );
         }
         assert!(prior.estimate(0, 64, None).is_none());
     }

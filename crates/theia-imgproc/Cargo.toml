@@ -1,0 +1,23 @@
+[package]
+name = "theia-imgproc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Bounded EXIF capture adapter, color spaces, antialiased resampling, border-monomorphized filters, warps, and contour analysis for theia"
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+theia-core = { path = "../theia-core" }
+theia-camera = { path = "../theia-camera" }
+consus-raster.workspace = true
+aequitas.workspace = true
+gaia.workspace = true
+leto.workspace = true
+
+[lints]
+workspace = true

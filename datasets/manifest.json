@@ -1,0 +1,161 @@
+{
+  "schema_version": 1,
+  "description": "Public photogrammetry and computer vision datasets for theia (Tier 1 committed < 1.5 MB, Tier 2 opt-in cached).",
+  "datasets": [
+    {
+      "id": "bal_ladybug_49",
+      "tier": 2,
+      "category": "sfm_bundle_adjustment",
+      "license": "Academic / UW GRAIL public release",
+      "source_page": "https://grail.cs.washington.edu/projects/bal/",
+      "urls": [
+        {
+          "url": "https://grail.cs.washington.edu/projects/bal/data/ladybug/problem-49-7776-pre.txt.bz2",
+          "filename": "problem-49-7776-pre.txt.bz2",
+          "decompress": "bz2",
+          "output": "problem-49-7776-pre.txt"
+        }
+      ],
+      "notes": "49 cameras, 7,776 3-D points, 31,843 observations in Bundler -Z format (448 KB bz2)."
+    },
+    {
+      "id": "opencv_calib_samples",
+      "tier": 1,
+      "category": "calibration_and_stereo",
+      "license": "Apache-2.0",
+      "source_page": "https://github.com/opencv/opencv/tree/4.x/samples/data",
+      "urls": [
+        {"url": "https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/left01.jpg", "filename": "opencv_calib/left01.jpg"},
+        {"url": "https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/left02.jpg", "filename": "opencv_calib/left02.jpg"},
+        {"url": "https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/left03.jpg", "filename": "opencv_calib/left03.jpg"},
+        {"url": "https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/left04.jpg", "filename": "opencv_calib/left04.jpg"},
+        {"url": "https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/left05.jpg", "filename": "opencv_calib/left05.jpg"},
+        {"url": "https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/left06.jpg", "filename": "opencv_calib/left06.jpg"},
+        {"url": "https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/aloeL.jpg", "filename": "opencv_calib/aloeL.jpg"},
+        {"url": "https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/aloeR.jpg", "filename": "opencv_calib/aloeR.jpg"}
+      ],
+      "notes": "Real chessboard calibration images (left01..06.jpg) and Middlebury Aloe stereo pair (aloeL/R.jpg)."
+    },
+    {
+      "id": "opencv_graf_homography",
+      "tier": 1,
+      "category": "features_and_homography",
+      "license": "Apache-2.0",
+      "source_page": "https://github.com/opencv/opencv/tree/4.x/samples/data",
+      "urls": [
+        {"url": "https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/graf1.png", "filename": "opencv_graf/graf1.png"},
+        {"url": "https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/graf3.png", "filename": "opencv_graf/graf3.png"},
+        {"url": "https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/H1to3p.xml", "filename": "opencv_graf/H1to3p.xml"}
+      ],
+      "notes": "VGG Graffiti viewpoint pair + ground-truth 3x3 homography (Tier 1 stores 0.5x grayscale lossless PNGs + scaled H1to3p.xml to keep total < 1.5 MB)."
+    },
+    {
+      "id": "openmvg_sceaux_castle",
+      "tier": 2,
+      "category": "photogrammetry_exif_sfm",
+      "license": "Public sample dataset (OpenMVG / Moulon)",
+      "source_page": "https://github.com/openMVG/ImageDataset_SceauxCastle",
+      "urls": [
+        {"url": "https://raw.githubusercontent.com/openMVG/ImageDataset_SceauxCastle/master/images/100_7100.JPG", "filename": "100_7100.JPG"},
+        {"url": "https://raw.githubusercontent.com/openMVG/ImageDataset_SceauxCastle/master/images/100_7101.JPG", "filename": "100_7101.JPG"},
+        {"url": "https://raw.githubusercontent.com/openMVG/ImageDataset_SceauxCastle/master/images/100_7102.JPG", "filename": "100_7102.JPG"},
+        {"url": "https://raw.githubusercontent.com/openMVG/ImageDataset_SceauxCastle/master/images/100_7103.JPG", "filename": "100_7103.JPG"},
+        {"url": "https://raw.githubusercontent.com/openMVG/ImageDataset_SceauxCastle/master/images/100_7104.JPG", "filename": "100_7104.JPG"},
+        {"url": "https://raw.githubusercontent.com/openMVG/ImageDataset_SceauxCastle/master/images/100_7105.JPG", "filename": "100_7105.JPG"},
+        {"url": "https://raw.githubusercontent.com/openMVG/ImageDataset_SceauxCastle/master/images/100_7106.JPG", "filename": "100_7106.JPG"},
+        {"url": "https://raw.githubusercontent.com/openMVG/ImageDataset_SceauxCastle/master/images/100_7107.JPG", "filename": "100_7107.JPG"},
+        {"url": "https://raw.githubusercontent.com/openMVG/ImageDataset_SceauxCastle/master/images/100_7108.JPG", "filename": "100_7108.JPG"},
+        {"url": "https://raw.githubusercontent.com/openMVG/ImageDataset_SceauxCastle/master/images/100_7109.JPG", "filename": "100_7109.JPG"},
+        {"url": "https://raw.githubusercontent.com/openMVG/ImageDataset_SceauxCastle/master/images/100_7110.JPG", "filename": "100_7110.JPG"}
+      ],
+      "notes": "11 real Canon Digital IXUS 800 IS JPEG photographs with EXIF optical metadata."
+    },
+    {
+      "id": "middlebury_2014_motorcycle",
+      "tier": 2,
+      "category": "stereo_sgm",
+      "license": "Academic / Middlebury Stereo 2014",
+      "source_page": "https://vision.middlebury.edu/stereo/data/scenes2014/",
+      "urls": [
+        {
+          "url": "https://vision.middlebury.edu/stereo/data/scenes2014/zip/Motorcycle-perfect.zip",
+          "filename": "Motorcycle-perfect.zip",
+          "extract": "zip"
+        }
+      ],
+      "notes": "Rectified high-res stereo pair with structured-light ground-truth disparity (disp0.pfm) and calib.txt (~105 MB)."
+    },
+    {
+      "id": "middlebury_temple_ring",
+      "tier": 2,
+      "category": "multiview_stereo",
+      "license": "Academic / Middlebury MVS",
+      "source_page": "https://vision.middlebury.edu/mview/data/",
+      "urls": [
+        {
+          "url": "https://vision.middlebury.edu/mview/data/data/templeRing.zip",
+          "filename": "templeRing.zip",
+          "extract": "zip"
+        }
+      ],
+      "notes": "47 calibrated turntable images with exact projection matrices templeR_par.txt (~11.7 MB)."
+    },
+    {
+      "id": "bop_tless_models",
+      "tier": 2,
+      "category": "device_cad_localization",
+      "license": "CC BY 4.0",
+      "source_page": "https://bop.felk.cvut.cz/datasets/",
+      "urls": [
+        {
+          "url": "https://huggingface.co/datasets/bop-benchmark/tless/resolve/main/tless_models.zip",
+          "filename": "tless_models.zip",
+          "extract": "zip"
+        }
+      ],
+      "notes": "30 industrial device CAD and reconstructed PLY meshes (~33.5 MB, CC BY 4.0)."
+    },
+    {
+      "id": "eth3d_courtyard_dslr",
+      "tier": 2,
+      "default_tier2": false,
+      "category": "dslr_sfm_mvs_laser_gt",
+      "license": "CC BY-NC-SA 4.0",
+      "source_page": "https://www.eth3d.net/datasets",
+      "urls": [
+        {
+          "url": "https://www.eth3d.net/data/courtyard_dslr_undistorted.7z",
+          "filename": "courtyard_dslr_undistorted.7z"
+        }
+      ],
+      "notes": "Heavy opt-in DSLR multi-view benchmark with laser-scanner GT (request explicitly via --dataset eth3d_courtyard_dslr)."
+    },
+    {
+      "id": "learned_vision_onnx",
+      "tier": 2,
+      "default_tier2": false,
+      "category": "learned_features_coeus",
+      "license": "Upstream model licenses (SuperPoint MagicLeap, XFeat Apache-2.0, LightGlue Apache-2.0)",
+      "source_page": "https://github.com/fabio-sim/LightGlue-ONNX",
+      "urls": [
+        {
+          "url": "https://github.com/fabio-sim/LightGlue-ONNX/releases/download/v0.1.3/superpoint.onnx",
+          "filename": "superpoint.onnx"
+        },
+        {
+          "url": "https://github.com/fabio-sim/LightGlue-ONNX/releases/download/v0.1.3/superpoint_lightglue.onnx",
+          "filename": "superpoint_lightglue.onnx"
+        },
+        {
+          "url": "https://github.com/DavideCatto/XFeat-ONNX/releases/download/V1.0.0/xfeat.onnx",
+          "filename": "xfeat.onnx"
+        },
+        {
+          "url": "https://github.com/DavideCatto/XFeat-ONNX/releases/download/V1.0.0/matching.onnx",
+          "filename": "matching.onnx"
+        }
+      ],
+      "notes": "Optional upstream learned extractor/matcher checkpoints executed purely on Atlas coeus-nn (request via --dataset learned_vision_onnx)."
+    }
+  ]
+}

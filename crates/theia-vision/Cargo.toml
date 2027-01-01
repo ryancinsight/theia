@@ -1,0 +1,57 @@
+[package]
+name = "theia-vision"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Atlas photogrammetry and 2-D/3-D computer vision facade (import path: `theia`)"
+keywords.workspace = true
+categories.workspace = true
+publish = true
+
+[lib]
+name = "theia"
+path = "src/lib.rs"
+
+[[bin]]
+name = "theia_parity_cli"
+path = "src/bin/theia_parity_cli.rs"
+
+[[bench]]
+name = "theia_benchmarks"
+harness = false
+
+[features]
+default = []
+gpu = ["theia-mvs/gpu", "dep:hephaestus-wgpu", "dep:eunomia"]
+gpu-dx12 = ["theia-mvs/gpu-dx12"]
+shader-validation = ["theia-mvs/shader-validation"]
+coeus = ["theia-features/coeus"]
+
+[dependencies]
+theia-core = { path = "../theia-core" }
+theia-imgproc = { path = "../theia-imgproc" }
+theia-features = { path = "../theia-features" }
+theia-calib = { path = "../theia-calib" }
+theia-markers = { path = "../theia-markers" }
+theia-sfm = { path = "../theia-sfm" }
+theia-mvs = { path = "../theia-mvs" }
+theia-localize = { path = "../theia-localize" }
+aequitas.workspace = true
+eunomia = { workspace = true, features = ["derive"], optional = true }
+hephaestus-wgpu = { workspace = true, optional = true }
+leto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+consus-raster.workspace = true
+criterion.workspace = true
+gaia.workspace = true
+leto.workspace = true
+
+[lints]
+workspace = true

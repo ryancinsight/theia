@@ -1,16 +1,29 @@
 [package]
 name = "theia-features"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.95"
-license = "MIT OR Apache-2.0"
-description = "Metric feature tracking with Tyche and Horae"
-repository = "https://github.com/ryancinsight/theia"
-publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Corner detectors (Noble, Harris, Shi-Tomasi, FAST-9), descriptors (RootSIFT-like, ORB, multiscale Noble/RootSIFT), matchers, pyramidal/dense LK optical flow, and Kalman tracking for theia"
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = []
+coeus = ["dep:coeus-core", "dep:coeus-tensor", "dep:coeus-nn"]
 
 [dependencies]
-horae-time = { version = "0.10.2", default-features = false }
-tyche-core = { version = "0.8.2", default-features = false, features = ["aequitas"] }
+theia-core = { path = "../theia-core" }
+theia-imgproc = { path = "../theia-imgproc" }
+coeus-core = { workspace = true, optional = true }
+coeus-nn = { workspace = true, optional = true }
+coeus-tensor = { workspace = true, optional = true }
+leto.workspace = true
+horae-time.workspace = true
+tyche-core.workspace = true
 
 [lints]
 workspace = true

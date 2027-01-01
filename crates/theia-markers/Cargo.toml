@@ -1,0 +1,23 @@
+[package]
+name = "theia-markers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Calibration targets (chessboard, circles grid), generalized curved dot rigs, and ArUco 4x4 fiducial detection and pose estimation for theia"
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+theia-core = { path = "../theia-core" }
+theia-calib = { path = "../theia-calib" }
+theia-features = { path = "../theia-features" }
+theia-imgproc = { path = "../theia-imgproc" }
+leto.workspace = true
+aequitas.workspace = true
+
+[lints]
+workspace = true

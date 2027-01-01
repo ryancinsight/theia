@@ -1,0 +1,852 @@
+//! Local feature descriptors: migrated 128-byte `RootSIFT`-like patch, ORB (`rBRIEF`), and multiscale Noble `RootSIFT`.
+
+use crate::corners::{Keypoint, detect_fast9};
+use theia_core::{DeterministicRng, GrayImage, MaskPredicate};
+use theia_imgproc::gaussian_pyramid;
+
+/// 128-byte `RootSIFT`-like gradient histogram descriptor migrated from `ritk-photogrammetry`.
+#[must_use]
+pub fn root_sift_patch(plane: &[f32], w: usize, h: usize, x: usize, y: usize) -> [u8; 128] {
+    let mut d = [0.0_f32; 128];
+    if x < 11
+        || y < 11
+        || x.saturating_add(11) >= w
+        || y.saturating_add(11) >= h
+        || plane.len() < w.saturating_mul(h)
+    {
+        return [0u8; 128];
+    }
+    for j in 0..20 {
+        for i in 0..20 {
+            let xx = x + i - 10;
+            let yy = y + j - 10;
+            let dx = plane[yy * w + xx + 1] - plane[yy * w + xx - 1];
+            let dy = plane[(yy + 1) * w + xx] - plane[(yy - 1) * w + xx];
+            let u = (dy.atan2(dx) * 4.0 / core::f32::consts::PI) + 4.0;
+            let bin = u.max(0.0) as usize;
+            let t = u - bin as f32;
+            let r = (i as f32 - 9.5).powi(2) + (j as f32 - 9.5).powi(2);
+            let m = (dx * dx + dy * dy).sqrt() / (64.0 + r);
+            let cell = ((j / 5) * 4 + i / 5) * 8;
+            d[cell + (bin & 7)] += m * (1.0 - t);
+            d[cell + ((bin + 1) & 7)] += m * t;
+        }
+    }
+    let sum = d.iter().sum::<f32>().max(1e-8);
+    d.map(|v| ((v / sum).sqrt() * 400.0).round().clamp(0.0, 255.0) as u8)
+}
+
+/// Deterministic 256-pair rotated BRIEF pattern generated once from `tyche-core`.
+fn brief_pairs() -> &'static [(i8, i8, i8, i8); 256] {
+    static PAIRS: std::sync::OnceLock<[(i8, i8, i8, i8); 256]> = std::sync::OnceLock::new();
+    PAIRS.get_or_init(|| {
+        let mut rng = DeterministicRng::new(0x5448_4549_414F_5242);
+        let mut pat = [(0i8, 0i8, 0i8, 0i8); 256];
+        for slot in &mut pat {
+            // Centered symmetric range [-11, 11] via uniform draw (no folded bias).
+            let mut draw = || -> i8 { (rng.next_index(23) as isize - 11) as i8 };
+            *slot = (draw(), draw(), draw(), draw());
+        }
+        pat
+    })
+}
+
+/// Cached `(dx, dy)` disk offsets for `radius == 7` used by ORB orientation.
+fn disk_offsets_r7() -> &'static [(isize, isize)] {
+    static OFFSETS: std::sync::OnceLock<Vec<(isize, isize)>> = std::sync::OnceLock::new();
+    OFFSETS.get_or_init(|| {
+        let mut v = Vec::new();
+        for dy in -7_isize..=7 {
+            for dx in -7_isize..=7 {
+                if dx * dx + dy * dy <= 49 {
+                    v.push((dx, dy));
+                }
+            }
+        }
+        v
+    })
+}
+
+/// Compute intensity-centroid orientation (radians) inside radius `r` around `(cx, cy)`.
+#[must_use]
+pub fn intensity_centroid_angle(img: &GrayImage, cx: isize, cy: isize, radius: isize) -> f32 {
+    let w = img.width() as isize;
+    let h = img.height() as isize;
+    if w == 0 || h == 0 || radius <= 0 {
+        return 0.0;
+    }
+    let wu = w as usize;
+    let raw = img.as_raw();
+    let interior = cx >= radius && cx + radius < w && cy >= radius && cy + radius < h;
+    let mut m10 = 0.0_f32;
+    let mut m01 = 0.0_f32;
+    if radius == 7 {
+        for &(dx, dy) in disk_offsets_r7() {
+            let v = if interior {
+                f32::from(raw[(cy + dy) as usize * wu + (cx + dx) as usize])
+            } else {
+                let x = (cx + dx).clamp(0, w - 1) as usize;
+                let y = (cy + dy).clamp(0, h - 1) as usize;
+                f32::from(raw[y * wu + x])
+            };
+            m10 += dx as f32 * v;
+            m01 += dy as f32 * v;
+        }
+        return m01.atan2(m10);
+    }
+    let r2 = radius * radius;
+    for dy in -radius..=radius {
+        let y_clamped = (cy + dy).clamp(0, h - 1) as usize * wu;
+        for dx in -radius..=radius {
+            if dx * dx + dy * dy > r2 {
+                continue;
+            }
+            let x = if interior {
+                (cx + dx) as usize
+            } else {
+                (cx + dx).clamp(0, w - 1) as usize
+            };
+            let v = f32::from(raw[y_clamped + x]);
+            m10 += dx as f32 * v;
+            m01 += dy as f32 * v;
+        }
+    }
+    m01.atan2(m10)
+}
+
+/// Extracted ORB feature (oriented FAST keypoint + 256-bit rotated BRIEF descriptor).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrbFeature {
+    /// Keypoint location, score, orientation, and octave.
+    pub keypoint: Keypoint,
+    /// 256-bit binary rBRIEF descriptor.
+    pub descriptor: [u8; 32],
+}
+
+/// Extract multiscale oriented FAST + rotated 256-bit BRIEF (ORB) features.
+#[must_use]
+pub fn extract_orb<M: MaskPredicate>(
+    img: &GrayImage,
+    levels: usize,
+    fast_threshold: u8,
+    max_per_level: usize,
+    mask: &M,
+) -> Vec<OrbFeature> {
+    let pyr = gaussian_pyramid(img, levels.max(1));
+    let pairs = brief_pairs();
+    let mut out = Vec::with_capacity(max_per_level.saturating_mul(pyr.len().min(8)));
+    for (oct, level) in pyr.iter().enumerate() {
+        let mut kps = detect_fast9(level, fast_threshold, mask);
+        kps.truncate(max_per_level);
+        let scale = f64::from(1u32 << oct);
+        let w = level.width() as isize;
+        let h = level.height() as isize;
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let wu = w as usize;
+        let raw = level.as_raw();
+        for kp in kps {
+            let cx = kp.x.round() as isize;
+            let cy = kp.y.round() as isize;
+            let angle = intensity_centroid_angle(level, cx, cy, 7);
+            let ca = angle.cos();
+            let sa = angle.sin();
+            // Rotated `[-11, 11]` fits strictly inside `±16` (`11 * sqrt(2) = 15.56`).
+            let interior = cx >= 16 && cx + 16 < w && cy >= 16 && cy + 16 < h;
+            let mut desc = [0u8; 32];
+            for (bit_idx, &(x0, y0, x1, y1)) in pairs.iter().enumerate() {
+                let rx0 = (f32::from(x0) * ca - f32::from(y0) * sa).round() as isize;
+                let ry0 = (f32::from(x0) * sa + f32::from(y0) * ca).round() as isize;
+                let rx1 = (f32::from(x1) * ca - f32::from(y1) * sa).round() as isize;
+                let ry1 = (f32::from(x1) * sa + f32::from(y1) * ca).round() as isize;
+                let (p0, p1) = if interior {
+                    (
+                        raw[(cy + ry0) as usize * wu + (cx + rx0) as usize],
+                        raw[(cy + ry1) as usize * wu + (cx + rx1) as usize],
+                    )
+                } else {
+                    (
+                        raw[(cy + ry0).clamp(0, h - 1) as usize * wu
+                            + (cx + rx0).clamp(0, w - 1) as usize],
+                        raw[(cy + ry1).clamp(0, h - 1) as usize * wu
+                            + (cx + rx1).clamp(0, w - 1) as usize],
+                    )
+                };
+                if p0 < p1 {
+                    desc[bit_idx / 8] |= 1u8 << (bit_idx & 7);
+                }
+            }
+            out.push(OrbFeature {
+                keypoint: Keypoint {
+                    x: kp.x * scale,
+                    y: kp.y * scale,
+                    score: kp.score,
+                    angle,
+                    octave: oct as u8,
+                },
+                descriptor: desc,
+            });
+        }
+    }
+    out
+}
+
+/// Extracted SIFT-like multiscale feature (keypoint + 128-byte `RootSIFT` descriptor).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SiftFeature {
+    /// Keypoint coordinates, score, and octave.
+    pub keypoint: Keypoint,
+    /// L1-normalized, square-rooted 128-D `RootSIFT` descriptor quantized to `u8`.
+    pub descriptor: [u8; 128],
+}
+
+/// Extract multiscale Noble-corner `RootSIFT`-like features across a Gaussian pyramid.
+#[must_use]
+pub fn extract_sift<M: MaskPredicate>(
+    img: &GrayImage,
+    levels: usize,
+    threshold: f32,
+    mask: &M,
+) -> Vec<SiftFeature> {
+    let pyr = gaussian_pyramid(img, levels.max(1));
+    let mut out = Vec::new();
+    let mut plane = Vec::new();
+    for (oct, level) in pyr.iter().enumerate() {
+        let w = level.width() as usize;
+        let h = level.height() as usize;
+        plane.clear();
+        plane.extend(level.as_raw().iter().map(|&v| f32::from(v)));
+        let kps = crate::corners::detect_noble(&plane, w, h, threshold, 9, mask);
+        let scale = f64::from(1u32 << oct);
+        for kp in kps {
+            let xi = kp.x.round() as usize;
+            let yi = kp.y.round() as usize;
+            out.push(SiftFeature {
+                keypoint: Keypoint {
+                    x: kp.x * scale,
+                    y: kp.y * scale,
+                    score: kp.score,
+                    angle: 0.0,
+                    octave: oct as u8,
+                },
+                descriptor: root_sift_patch(&plane, w, h, xi, yi),
+            });
+        }
+    }
+    out
+}
+
+/// Hamming distance between two 256-bit ORB descriptors using 64-bit word popcounts.
+#[inline]
+#[must_use]
+pub fn hamming_distance(a: &[u8; 32], b: &[u8; 32]) -> u32 {
+    let mut total = 0u32;
+    for (&ca, &cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0.iter()) {
+        total += (u64::from_ne_bytes(ca) ^ u64::from_ne_bytes(cb)).count_ones();
+    }
+    total
+}
+
+/// L1 distance between two 128-byte `RootSIFT` descriptors.
+#[inline]
+#[must_use]
+pub fn l1_distance_128(a: &[u8; 128], b: &[u8; 128]) -> u32 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| u32::from(x.abs_diff(y)))
+        .sum()
+}
+
+/// Configuration for Lowe-style Difference-of-Gaussians (`DoG`) `RootSIFT` feature extraction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DogSiftConfig {
+    /// Number of pyramid octaves (0 = auto-bounded by image size).
+    pub octaves: usize,
+    /// Number of detected scale intervals `s` per octave (builds `s + 3` Gaussian levels).
+    pub scales_per_octave: usize,
+    /// Assumed base blur sigma for octave 0 (Lowe default: `1.6`).
+    pub base_sigma: f32,
+    /// Minimum refined `|DoG|` contrast in normalized `[0, 1]` intensity units.
+    pub contrast_threshold: f32,
+    /// Maximum principal-curvature edge ratio `r` (Lowe default: `10.0`).
+    pub edge_ratio: f32,
+    /// Maximum number of features retained (highest contrast first).
+    pub max_features: usize,
+}
+
+impl Default for DogSiftConfig {
+    fn default() -> Self {
+        Self {
+            octaves: 4,
+            scales_per_octave: 3,
+            base_sigma: 1.6,
+            contrast_threshold: 0.03,
+            edge_ratio: 10.0,
+            max_features: 2000,
+        }
+    }
+}
+
+fn gaussian_kernel_f32(sigma: f32) -> Vec<f32> {
+    if sigma <= 0.1 {
+        return vec![1.0];
+    }
+    let radius = (sigma * 3.0).ceil() as usize;
+    let mut k = Vec::with_capacity(radius * 2 + 1);
+    let inv2s2 = 0.5 / (sigma * sigma);
+    let mut sum = 0.0_f32;
+    for i in -(radius as isize)..=(radius as isize) {
+        let x = i as f32;
+        let w = (-x * x * inv2s2).exp();
+        k.push(w);
+        sum += w;
+    }
+    for v in &mut k {
+        *v /= sum;
+    }
+    k
+}
+
+fn blur_separable_f32(
+    src: &[f32],
+    w: usize,
+    h: usize,
+    sigma: f32,
+    tmp: &mut Vec<f32>,
+    dst: &mut Vec<f32>,
+) {
+    let k = gaussian_kernel_f32(sigma);
+    let r = k.len() / 2;
+    tmp.resize(w * h, 0.0);
+    dst.resize(w * h, 0.0);
+    if r == 0 || w == 0 || h == 0 {
+        dst.copy_from_slice(&src[..w * h]);
+        return;
+    }
+    let w_max = (w - 1) as isize;
+    let h_max = (h - 1) as isize;
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = 0.0_f32;
+            for (ki, &wt) in k.iter().enumerate() {
+                let sx = (x as isize + ki as isize - r as isize).clamp(0, w_max) as usize;
+                acc += src[row + sx] * wt;
+            }
+            tmp[row + x] = acc;
+        }
+    }
+    for y in 0..h {
+        let out_row = y * w;
+        for x in 0..w {
+            let mut acc = 0.0_f32;
+            for (ki, &wt) in k.iter().enumerate() {
+                let sy = (y as isize + ki as isize - r as isize).clamp(0, h_max) as usize;
+                acc += tmp[sy * w + x] * wt;
+            }
+            dst[out_row + x] = acc;
+        }
+    }
+}
+
+fn downsample_half_f32(src: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
+    let nw = w / 2;
+    let nh = h / 2;
+    let mut dst = Vec::with_capacity(nw * nh);
+    for y in 0..nh {
+        let row = (y * 2) * w;
+        for x in 0..nw {
+            dst.push(src[row + x * 2]);
+        }
+    }
+    (dst, nw, nh)
+}
+
+fn sample_f32_bilinear(plane: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
+    if w == 0 || h == 0 {
+        return 0.0;
+    }
+    let fx = x.clamp(0.0, (w - 1) as f32);
+    let fy = y.clamp(0.0, (h - 1) as f32);
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let dx = fx - x0 as f32;
+    let dy = fy - y0 as f32;
+    let top = plane[y0 * w + x0] * (1.0 - dx) + plane[y0 * w + x1] * dx;
+    let bot = plane[y1 * w + x0] * (1.0 - dx) + plane[y1 * w + x1] * dx;
+    top * (1.0 - dy) + bot * dy
+}
+
+fn solve_3x3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
+    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if det.abs() < 1e-12 || !det.is_finite() {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let x0 = (b[0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (b[1] * a[2][2] - a[1][2] * b[2])
+        + a[0][2] * (b[1] * a[2][1] - a[1][1] * b[2]))
+        * inv;
+    let x1 = (a[0][0] * (b[1] * a[2][2] - a[1][2] * b[2])
+        - b[0] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * b[2] - b[1] * a[2][0]))
+        * inv;
+    let x2 = (a[0][0] * (a[1][1] * b[2] - b[1] * a[2][1])
+        - a[0][1] * (a[1][0] * b[2] - b[1] * a[2][0])
+        + b[0] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]))
+        * inv;
+    (x0.is_finite() && x1.is_finite() && x2.is_finite()).then_some([x0, x1, x2])
+}
+
+fn dominant_orientation(plane: &[f32], w: usize, h: usize, cx: f32, cy: f32, sigma: f32) -> f32 {
+    let mut hist = [0.0_f32; 36];
+    let win_sigma = 1.5 * sigma;
+    let radius = (win_sigma * 3.0).round().max(3.0) as isize;
+    let inv2s2 = 0.5 / (win_sigma * win_sigma).max(0.25);
+    let ix = cx.round() as isize;
+    let iy = cy.round() as isize;
+    for dy in -radius..=radius {
+        let y = iy + dy;
+        if y < 1 || y + 1 >= h as isize {
+            continue;
+        }
+        for dx in -radius..=radius {
+            let x = ix + dx;
+            if x < 1 || x + 1 >= w as isize {
+                continue;
+            }
+            let r2 = (x as f32 - cx).powi(2) + (y as f32 - cy).powi(2);
+            let wt = (-r2 * inv2s2).exp();
+            let yu = y as usize;
+            let xu = x as usize;
+            let gx = plane[yu * w + xu + 1] - plane[yu * w + xu - 1];
+            let gy = plane[(yu + 1) * w + xu] - plane[(yu - 1) * w + xu];
+            let mag = (gx * gx + gy * gy).sqrt();
+            let ang = gy.atan2(gx); // [-pi, pi]
+            let bin_f = (ang + core::f32::consts::PI) * (36.0 / (2.0 * core::f32::consts::PI));
+            let bin = (bin_f.floor() as isize).rem_euclid(36) as usize;
+            hist[bin] += mag * wt;
+        }
+    }
+    let mut best_bin = 0usize;
+    let mut best_val = -1.0_f32;
+    for (i, &v) in hist.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
+            best_bin = i;
+        }
+    }
+    let l = hist[(best_bin + 35) % 36];
+    let c = hist[best_bin];
+    let r = hist[(best_bin + 1) % 36];
+    let denom = l - 2.0 * c + r;
+    let offset = if denom.abs() > 1e-8 {
+        (0.5 * (l - r) / denom).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    ((best_bin as f32 + 0.5 + offset) * (2.0 * core::f32::consts::PI / 36.0))
+        - core::f32::consts::PI
+}
+
+fn rotated_root_sift_descriptor(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    sigma: f32,
+    angle: f32,
+) -> [u8; 128] {
+    let mut desc = [0.0_f32; 128];
+    let cos_a = angle.cos();
+    let sin_a = angle.sin();
+    let cell_width = (3.0 * sigma).max(2.0);
+    let radius = (cell_width * core::f32::consts::SQRT_2 * 2.5).ceil() as isize;
+    let half_w = radius.min(20);
+    let inv_cell = 1.0 / cell_width;
+    let inv_sig2 = 0.5 / 4.0; // Gaussian window over 4x4 descriptor grid (sigma = 2 cells)
+
+    let ix = cx.round() as isize;
+    let iy = cy.round() as isize;
+    for dy in -half_w..=half_w {
+        let y = iy + dy;
+        if y < 1 || y + 1 >= h as isize {
+            continue;
+        }
+        for dx in -half_w..=half_w {
+            let x = ix + dx;
+            if x < 1 || x + 1 >= w as isize {
+                continue;
+            }
+            let rx = ((x as f32 - cx) * cos_a + (y as f32 - cy) * sin_a) * inv_cell;
+            let ry = (-(x as f32 - cx) * sin_a + (y as f32 - cy) * cos_a) * inv_cell;
+            let bx = rx + 1.5;
+            let by = ry + 1.5;
+            if bx <= -1.0 || bx >= 4.0 || by <= -1.0 || by >= 4.0 {
+                continue;
+            }
+            let gx = sample_f32_bilinear(plane, w, h, x as f32 + 1.0, y as f32)
+                - sample_f32_bilinear(plane, w, h, x as f32 - 1.0, y as f32);
+            let gy = sample_f32_bilinear(plane, w, h, x as f32, y as f32 + 1.0)
+                - sample_f32_bilinear(plane, w, h, x as f32, y as f32 - 1.0);
+            let mag = (gx * gx + gy * gy).sqrt() * (-(rx * rx + ry * ry) * inv_sig2).exp();
+            let rel_ang = (gy.atan2(gx) - angle).rem_euclid(2.0 * core::f32::consts::PI);
+            let bo = rel_ang * (8.0 / (2.0 * core::f32::consts::PI));
+
+            let x0 = bx.floor() as isize;
+            let y0 = by.floor() as isize;
+            let o0 = bo.floor() as isize;
+            let fx = bx - x0 as f32;
+            let fy = by - y0 as f32;
+            let fo = bo - o0 as f32;
+
+            for ky in 0..=1_isize {
+                let yy = y0 + ky;
+                if !(0..4).contains(&yy) {
+                    continue;
+                }
+                let wy = if ky == 0 { 1.0 - fy } else { fy };
+                for kx in 0..=1_isize {
+                    let xx = x0 + kx;
+                    if !(0..4).contains(&xx) {
+                        continue;
+                    }
+                    let wx = if kx == 0 { 1.0 - fx } else { fx };
+                    let wxy = mag * wx * wy;
+                    let base = ((yy as usize) * 4 + (xx as usize)) * 8;
+                    desc[base + (o0.rem_euclid(8) as usize)] += wxy * (1.0 - fo);
+                    desc[base + ((o0 + 1).rem_euclid(8) as usize)] += wxy * fo;
+                }
+            }
+        }
+    }
+    // RootSIFT: L1 normalize, elementwise sqrt (Hellinger kernel), quantize to u8.
+    let l1 = desc.iter().sum::<f32>().max(1e-8);
+    desc.map(|v| ((v / l1).sqrt() * 512.0).round().clamp(0.0, 255.0) as u8)
+}
+
+/// Extract rotation- and scale-invariant Lowe-style Difference-of-Gaussians (`DoG`) `RootSIFT`
+/// features with 3-D quadratic sub-pixel/sub-scale refinement, edge rejection, and dominant
+/// orientation histograms. Reuses separable blur scratch buffers across all scales and octaves.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn extract_dog_sift<M: MaskPredicate>(
+    img: &GrayImage,
+    cfg: DogSiftConfig,
+    mask: &M,
+) -> Vec<SiftFeature> {
+    let base_w = img.width() as usize;
+    let base_h = img.height() as usize;
+    if base_w < 16 || base_h < 16 || cfg.scales_per_octave == 0 || cfg.max_features == 0 {
+        return Vec::new();
+    }
+    let s_per_oct = cfg.scales_per_octave.max(1);
+    let n_gauss = s_per_oct + 3;
+    let k_step = 2.0_f32.powf(1.0 / s_per_oct as f32);
+    let edge_thresh = (cfg.edge_ratio + 1.0).powi(2) / cfg.edge_ratio.max(1e-4);
+
+    let mut base_plane: Vec<f32> = img.as_raw().iter().map(|&v| f32::from(v) / 255.0).collect();
+    let mut tmp = Vec::with_capacity(base_w * base_h);
+    let mut oct_input = Vec::with_capacity(base_w * base_h);
+    blur_separable_f32(
+        &base_plane,
+        base_w,
+        base_h,
+        cfg.base_sigma,
+        &mut tmp,
+        &mut oct_input,
+    );
+    base_plane.clear();
+
+    let mut cur_w = base_w;
+    let mut cur_h = base_h;
+    let max_oct = if cfg.octaves == 0 { 4 } else { cfg.octaves };
+    let mut features = Vec::new();
+
+    for oct in 0..max_oct {
+        if cur_w < 12 || cur_h < 12 {
+            break;
+        }
+        let mut gauss: Vec<Vec<f32>> = Vec::with_capacity(n_gauss);
+        gauss.push(oct_input.clone());
+        let mut prev_sigma = cfg.base_sigma;
+        for si in 1..n_gauss {
+            let target_sigma = cfg.base_sigma * k_step.powi(si as i32);
+            let d_sigma = (target_sigma * target_sigma - prev_sigma * prev_sigma)
+                .max(0.0)
+                .sqrt();
+            let mut next = Vec::new();
+            blur_separable_f32(&gauss[si - 1], cur_w, cur_h, d_sigma, &mut tmp, &mut next);
+            gauss.push(next);
+            prev_sigma = target_sigma;
+        }
+
+        let mut dogs: Vec<Vec<f32>> = Vec::with_capacity(n_gauss - 1);
+        for si in 0..(n_gauss - 1) {
+            let d: Vec<f32> = gauss[si + 1]
+                .iter()
+                .zip(&gauss[si])
+                .map(|(&a, &b)| a - b)
+                .collect();
+            dogs.push(d);
+        }
+
+        let scale_factor = f64::from(1u32 << oct);
+        for si in 1..=s_per_oct {
+            let dm = &dogs[si - 1];
+            let dc = &dogs[si];
+            let dp = &dogs[si + 1];
+            for y in 2..(cur_h - 2) {
+                for x in 2..(cur_w - 2) {
+                    let idx = y * cur_w + x;
+                    let val = dc[idx];
+                    if val.abs() < cfg.contrast_threshold * 0.5 {
+                        continue;
+                    }
+                    let mut is_max = true;
+                    let mut is_min = true;
+                    'nbr: for plane in [dm, dc, dp] {
+                        for oy in -1_isize..=1 {
+                            let row = (y as isize + oy) as usize * cur_w;
+                            for ox in -1_isize..=1 {
+                                let v = plane[row + (x as isize + ox) as usize];
+                                if v > val {
+                                    is_max = false;
+                                }
+                                if v < val {
+                                    is_min = false;
+                                }
+                                if !is_max && !is_min {
+                                    break 'nbr;
+                                }
+                            }
+                        }
+                    }
+                    if !is_max && !is_min {
+                        continue;
+                    }
+                    // Strictly greater/less than immediate 26 neighbors isn't needed if we refine.
+                    let (mut rx, mut ry, mut rs) = (x as isize, y as isize, si as isize);
+                    let mut dx_hat = [0.0_f64; 3];
+                    let mut refined_val = f64::from(val);
+                    let mut accepted = false;
+                    for _ in 0..3 {
+                        if rx < 2
+                            || ry < 2
+                            || rx + 2 >= cur_w as isize
+                            || ry + 2 >= cur_h as isize
+                            || rs < 1
+                            || rs + 1 >= dogs.len() as isize
+                        {
+                            break;
+                        }
+                        let ru = rx as usize;
+                        let ruy = ry as usize;
+                        let rsu = rs as usize;
+                        let p_c = &dogs[rsu];
+                        let p_m = &dogs[rsu - 1];
+                        let p_p = &dogs[rsu + 1];
+                        let c = f64::from(p_c[ruy * cur_w + ru]);
+                        let gx =
+                            0.5 * f64::from(p_c[ruy * cur_w + ru + 1] - p_c[ruy * cur_w + ru - 1]);
+                        let gy = 0.5
+                            * f64::from(p_c[(ruy + 1) * cur_w + ru] - p_c[(ruy - 1) * cur_w + ru]);
+                        let gs = 0.5 * f64::from(p_p[ruy * cur_w + ru] - p_m[ruy * cur_w + ru]);
+                        let dxx = f64::from(p_c[ruy * cur_w + ru + 1] + p_c[ruy * cur_w + ru - 1])
+                            - 2.0 * c;
+                        let dyy =
+                            f64::from(p_c[(ruy + 1) * cur_w + ru] + p_c[(ruy - 1) * cur_w + ru])
+                                - 2.0 * c;
+                        let dss =
+                            f64::from(p_p[ruy * cur_w + ru] + p_m[ruy * cur_w + ru]) - 2.0 * c;
+                        let dxy = 0.25
+                            * f64::from(
+                                p_c[(ruy + 1) * cur_w + ru + 1]
+                                    - p_c[(ruy + 1) * cur_w + ru - 1]
+                                    - p_c[(ruy - 1) * cur_w + ru + 1]
+                                    + p_c[(ruy - 1) * cur_w + ru - 1],
+                            );
+                        let dxs = 0.25
+                            * f64::from(
+                                p_p[ruy * cur_w + ru + 1]
+                                    - p_p[ruy * cur_w + ru - 1]
+                                    - p_m[ruy * cur_w + ru + 1]
+                                    + p_m[ruy * cur_w + ru - 1],
+                            );
+                        let dys = 0.25
+                            * f64::from(
+                                p_p[(ruy + 1) * cur_w + ru]
+                                    - p_p[(ruy - 1) * cur_w + ru]
+                                    - p_m[(ruy + 1) * cur_w + ru]
+                                    + p_m[(ruy - 1) * cur_w + ru],
+                            );
+                        let Some(step) = solve_3x3(
+                            [[dxx, dxy, dxs], [dxy, dyy, dys], [dxs, dys, dss]],
+                            [-gx, -gy, -gs],
+                        ) else {
+                            break;
+                        };
+                        dx_hat = step;
+                        refined_val = c + 0.5 * (gx * step[0] + gy * step[1] + gs * step[2]);
+                        if step[0].abs() < 0.5 && step[1].abs() < 0.5 && step[2].abs() < 0.5 {
+                            // Edge response rejection via 2x2 Hessian trace^2 / det ratio.
+                            let det_h = dxx * dyy - dxy * dxy;
+                            let tr_h = dxx + dyy;
+                            if det_h > 0.0
+                                && (tr_h * tr_h) < f64::from(edge_thresh) * det_h
+                                && refined_val.abs() >= f64::from(cfg.contrast_threshold)
+                            {
+                                accepted = true;
+                            }
+                            break;
+                        }
+                        rx += step[0].round() as isize;
+                        ry += step[1].round() as isize;
+                        rs += step[2].round() as isize;
+                    }
+                    if !accepted {
+                        continue;
+                    }
+                    let kx = (rx as f64 + dx_hat[0]) * scale_factor;
+                    let ky = (ry as f64 + dx_hat[1]) * scale_factor;
+                    if !mask.contains(kx, ky, base_w as f64, base_h as f64) {
+                        continue;
+                    }
+                    let sigma_oct = cfg.base_sigma * k_step.powf((rs as f64 + dx_hat[2]) as f32);
+                    let g_plane = &gauss[rs as usize];
+                    let angle = dominant_orientation(
+                        g_plane,
+                        cur_w,
+                        cur_h,
+                        (rx as f64 + dx_hat[0]) as f32,
+                        (ry as f64 + dx_hat[1]) as f32,
+                        sigma_oct,
+                    );
+                    let descriptor = rotated_root_sift_descriptor(
+                        g_plane,
+                        cur_w,
+                        cur_h,
+                        (rx as f64 + dx_hat[0]) as f32,
+                        (ry as f64 + dx_hat[1]) as f32,
+                        sigma_oct,
+                        angle,
+                    );
+                    features.push(SiftFeature {
+                        keypoint: Keypoint {
+                            x: kx,
+                            y: ky,
+                            score: refined_val.abs() as f32,
+                            angle,
+                            octave: oct as u8,
+                        },
+                        descriptor,
+                    });
+                }
+            }
+        }
+
+        let (next_oct, nw, nh) = downsample_half_f32(&gauss[s_per_oct], cur_w, cur_h);
+        oct_input = next_oct;
+        cur_w = nw;
+        cur_h = nh;
+    }
+
+    features.sort_by(|a, b| {
+        b.keypoint
+            .score
+            .total_cmp(&a.keypoint.score)
+            .then_with(|| a.keypoint.x.total_cmp(&b.keypoint.x))
+            .then_with(|| a.keypoint.y.total_cmp(&b.keypoint.y))
+    });
+    features.truncate(cfg.max_features);
+    features
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod dog_sift_tests {
+    use super::*;
+    use crate::matcher::match_sift;
+    use theia_core::FullFrame;
+
+    fn render_textured_scene(w: u32, h: u32, angle_rad: f64) -> GrayImage {
+        let mut rng = DeterministicRng::new(0x51F7_D060);
+        let mut blobs = Vec::new();
+        for _ in 0..32 {
+            let bx = (rng.next_f64() - 0.5) * 90.0;
+            let by = (rng.next_f64() - 0.5) * 90.0;
+            let sigma = 2.0 + rng.next_f64() * 3.5;
+            let amp = if rng.next_u64().is_multiple_of(2) {
+                120.0
+            } else {
+                -110.0
+            };
+            blobs.push((bx, by, sigma, amp));
+        }
+        let cx = f64::from(w) * 0.5;
+        let cy = f64::from(h) * 0.5;
+        let (sa, ca) = angle_rad.sin_cos();
+        let mut raw = vec![0u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = f64::from(x) - cx;
+                let dy = f64::from(y) - cy;
+                // Inverse rotate pixel into canonical scene coordinates.
+                let sx = dx * ca + dy * sa;
+                let sy = -dx * sa + dy * ca;
+                let mut val = 128.0;
+                for &(bx, by, sig, amp) in &blobs {
+                    let r2 = (sx - bx).powi(2) + (sy - by).powi(2);
+                    val += amp * (-r2 / (2.0 * sig * sig)).exp();
+                }
+                raw[(y * w + x) as usize] = val.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        GrayImage::from_raw(w, h, raw).unwrap()
+    }
+
+    #[test]
+    fn dog_sift_matches_rotated_scene_and_rejects_pure_step_edge() {
+        let im0 = render_textured_scene(160, 160, 0.0);
+        let im1 = render_textured_scene(160, 160, 35.0_f64.to_radians());
+        let cfg = DogSiftConfig {
+            contrast_threshold: 0.025,
+            max_features: 400,
+            ..DogSiftConfig::default()
+        };
+        let f0 = extract_dog_sift(&im0, cfg, &FullFrame);
+        let f1 = extract_dog_sift(&im1, cfg, &FullFrame);
+        assert!(f0.len() >= 15, "f0={}", f0.len());
+        assert!(f1.len() >= 15, "f1={}", f1.len());
+
+        let d0: Vec<[u8; 128]> = f0.iter().map(|f| f.descriptor).collect();
+        let d1: Vec<[u8; 128]> = f1.iter().map(|f| f.descriptor).collect();
+        let matches = match_sift(&d0, &d1, 2500, 0.85);
+        assert!(
+            matches.len() >= 6,
+            "expected rotation-invariant DoG SIFT matches >= 6, got {}",
+            matches.len()
+        );
+
+        // Pure vertical step edge should produce zero accepted features.
+        let mut edge_raw = vec![40u8; 96 * 96];
+        for y in 0..96 {
+            for x in 48..96 {
+                edge_raw[y * 96 + x] = 220;
+            }
+        }
+        let edge_img = GrayImage::from_raw(96, 96, edge_raw).unwrap();
+        let edge_feats = extract_dog_sift(&edge_img, cfg, &FullFrame);
+        assert!(
+            edge_feats.is_empty(),
+            "step edge should be rejected by Hessian ratio, got {}",
+            edge_feats.len()
+        );
+    }
+}

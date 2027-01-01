@@ -1,0 +1,23 @@
+[package]
+name = "theia-sfm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Deterministic multiview tracks, incremental SfM, monomorphized Schur Bundle Adjustment (DenseCholesky, SparseLu, IterativePcg), pose-graph optimization, and BAL I/O for theia"
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+theia-core = { path = "../theia-core" }
+theia-calib = { path = "../theia-calib" }
+leto.workspace = true
+leto-ops.workspace = true
+athena-core.workspace = true
+athena-leto.workspace = true
+
+[lints]
+workspace = true
