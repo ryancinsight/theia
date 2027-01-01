@@ -592,7 +592,9 @@ pub fn clean_mesh_gaia(
 }
 
 mod color;
-pub use color::{ColorView, color_mesh_vertices_occluded};
+pub use color::{
+    ColorView, VertexColorConfig, color_mesh_vertices_occluded, color_mesh_vertices_with_config,
+};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

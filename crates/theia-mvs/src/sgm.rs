@@ -14,6 +14,18 @@ pub enum SgmSubpixelMode {
     Equiangular,
 }
 
+/// Edge-gradient guide mode for Hirschmüller edge-adaptive `P2`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SgmEdgeMode {
+    /// Classical linear intensity difference `|I(p) - I(q)|`.
+    #[default]
+    LinearIntensity,
+    /// Weber–Fechner log-luminance difference `|L(p) - L(q)|` (`L(I) = ln(I / 16 + 1)`),
+    /// preserving depth-boundary relaxation inside dark shadows invariant to multiplicative
+    /// illumination attenuation.
+    WeberLog,
+}
+
 /// SGM configuration parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SgmConfig {
@@ -48,6 +60,12 @@ pub struct SgmConfig {
     pub subpixel_mode: SgmSubpixelMode,
     /// Intensity sigma for bilateral-weighted 3×3 median filter (`0.0` = unweighted median).
     pub median_sigma_i: f32,
+    /// Edge-gradient guide mode for Hirschmüller edge-adaptive `P2`.
+    pub edge_mode: SgmEdgeMode,
+    /// Optional Hirschmüller WTA uniqueness margin percentage (`0` = disabled; e.g. `5..=15`
+    /// rejects ambiguous pixels whose best non-adjacent disparity `|d - d*| > 1` is within
+    /// `uniqueness_ratio%` of the winning aggregated cost).
+    pub uniqueness_ratio: u8,
 }
 
 impl Default for SgmConfig {
@@ -67,14 +85,17 @@ impl Default for SgmConfig {
             birchfield_tomasi: false,
             subpixel_mode: SgmSubpixelMode::Parabolic,
             median_sigma_i: 0.0,
+            edge_mode: SgmEdgeMode::LinearIntensity,
+            uniqueness_ratio: 0,
         }
     }
 }
 
 impl SgmConfig {
-    /// High-quality preset enabling 5×5 Census + truncated AD, edge-adaptive `P2`,
-    /// equiangular subpixel refinement (Haller & Nedevschi, CVPR 2012), bilateral 3×3 median,
-    /// and speckle filtering. `census_9x7` and `birchfield_tomasi` remain opt-in flags.
+    /// High-quality preset enabling 5×5 Census + truncated AD, Weber–Fechner shadow-invariant
+    /// edge-adaptive `P2`, 5% Hirschmüller uniqueness filtering, equiangular subpixel refinement
+    /// (Haller & Nedevschi, CVPR 2012), bilateral 3×3 median, and speckle filtering.
+    /// `census_9x7` and `birchfield_tomasi` remain opt-in flags.
     #[must_use]
     pub const fn high_quality() -> Self {
         Self {
@@ -92,6 +113,8 @@ impl SgmConfig {
             birchfield_tomasi: false,
             subpixel_mode: SgmSubpixelMode::Equiangular,
             median_sigma_i: 15.0,
+            edge_mode: SgmEdgeMode::WeberLog,
+            uniqueness_ratio: 5,
         }
     }
 }
@@ -123,6 +146,7 @@ pub struct SgmWorkspace {
     cur_u32: Vec<u32>,
     src_u32: Vec<u32>,
     disp_r: Vec<f32>,
+    log_guide: Vec<u8>,
     median_buf: Vec<f32>,
     speckle_labels: Vec<u32>,
     speckle_queue: Vec<usize>,
@@ -833,9 +857,9 @@ fn precompute_bt_bounds_into(img: &GrayImage, min2: &mut [u16], max2: &mut [u16]
     if w == 0 || h == 0 {
         return;
     }
-    for y in 0..h {
+    moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(min2, w, |y, min_row| {
         let row = y * w;
-        for x in 0..w {
+        for (x, slot) in min_row.iter_mut().enumerate().take(w) {
             let ic = u16::from(raw[row + x]);
             let il = if x > 0 {
                 u16::from(raw[row + x - 1])
@@ -848,11 +872,38 @@ fn precompute_bt_bounds_into(img: &GrayImage, min2: &mut [u16], max2: &mut [u16]
                 ic
             };
             let c2 = ic << 1;
-            let lo_mid = ic + il;
-            let hi_mid = ic + ir;
-            min2[row + x] = c2.min(lo_mid).min(hi_mid);
-            max2[row + x] = c2.max(lo_mid).max(hi_mid);
+            *slot = c2.min(ic + il).min(ic + ir);
         }
+    });
+    moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(max2, w, |y, max_row| {
+        let row = y * w;
+        for (x, slot) in max_row.iter_mut().enumerate().take(w) {
+            let ic = u16::from(raw[row + x]);
+            let il = if x > 0 {
+                u16::from(raw[row + x - 1])
+            } else {
+                ic
+            };
+            let ir = if x + 1 < w {
+                u16::from(raw[row + x + 1])
+            } else {
+                ic
+            };
+            let c2 = ic << 1;
+            *slot = c2.max(ic + il).max(ic + ir);
+        }
+    });
+}
+
+fn fill_weber_log_guide(src: &[u8], dst: &mut [u8]) {
+    let scale = 255.0_f64 / (1.0_f64 + 255.0 / 16.0).ln();
+    let lut: [u8; 256] = core::array::from_fn(|i| {
+        ((1.0_f64 + (i as f64) / 16.0).ln() * scale)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    });
+    for (out, &v) in dst.iter_mut().zip(src) {
+        *out = lut[usize::from(v)];
     }
 }
 
@@ -890,8 +941,10 @@ fn wta_subpixel_u16_into(
     nd: usize,
     min_disp: usize,
     equiangular: bool,
+    uniqueness_ratio: u8,
     out: &mut [f32],
 ) {
+    let uniq_scale = 100u32 + u32::from(uniqueness_ratio);
     moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(out, w, |y, out_row| {
         let row_base = y * w * nd;
         for (x, slot) in out_row.iter_mut().enumerate().take(w) {
@@ -903,6 +956,20 @@ fn wta_subpixel_u16_into(
                 if v < best_c {
                     best_c = v;
                     best_d = d;
+                }
+            }
+            if uniqueness_ratio > 0 {
+                let mut second_c = u16::MAX;
+                for (d, &v) in slice.iter().enumerate() {
+                    if d.abs_diff(best_d) > 1 && v < second_c {
+                        second_c = v;
+                    }
+                }
+                if second_c != u16::MAX
+                    && u32::from(second_c) * 100 <= u32::from(best_c) * uniq_scale
+                {
+                    *slot = f32::NAN;
+                    continue;
                 }
             }
             let mut sub = best_d as f32;
@@ -925,8 +992,10 @@ fn wta_subpixel_u32_into(
     nd: usize,
     min_disp: usize,
     equiangular: bool,
+    uniqueness_ratio: u8,
     out: &mut [f32],
 ) {
+    let uniq_scale = 100u64 + u64::from(uniqueness_ratio);
     moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(out, w, |y, out_row| {
         let row_base = y * w * nd;
         for (x, slot) in out_row.iter_mut().enumerate().take(w) {
@@ -938,6 +1007,20 @@ fn wta_subpixel_u32_into(
                 if v < best_c {
                     best_c = v;
                     best_d = d;
+                }
+            }
+            if uniqueness_ratio > 0 {
+                let mut second_c = u32::MAX;
+                for (d, &v) in slice.iter().enumerate() {
+                    if d.abs_diff(best_d) > 1 && v < second_c {
+                        second_c = v;
+                    }
+                }
+                if second_c != u32::MAX
+                    && u64::from(second_c) * 100 <= u64::from(best_c) * uniq_scale
+                {
+                    *slot = f32::NAN;
+                    continue;
                 }
             }
             let mut sub = best_d as f32;
@@ -1253,6 +1336,17 @@ fn solve_sgm_pass(
     let nd = cfg.num_disp;
     let vol = w * h * nd;
     let adaptive_p2 = cfg.edge_grad_scale > 0;
+    let use_log = adaptive_p2
+        && cfg.edge_mode == SgmEdgeMode::WeberLog
+        && ensure_len(&mut ws.log_guide, w * h);
+    if use_log {
+        fill_weber_log_guide(ref_raw, &mut ws.log_guide[..w * h]);
+    }
+    let guide_ref: &[u8] = if use_log {
+        &ws.log_guide[..w * h]
+    } else {
+        ref_raw
+    };
     if use_u16 {
         let lut16 = build_p2_lut_u16(cfg.p1, cfg.p2, cfg.edge_grad_scale);
         let mut bufs = SgmPathBuffersU16 {
@@ -1267,7 +1361,7 @@ fn solve_sgm_pass(
             nd,
             p1: cfg.p1 as u16,
             p2: cfg.p2 as u16,
-            ref_raw,
+            ref_raw: guide_ref,
             p2_lut: &lut16,
             adaptive_p2,
         };
@@ -1278,6 +1372,7 @@ fn solve_sgm_pass(
             nd,
             cfg.min_disp,
             cfg.subpixel_mode == SgmSubpixelMode::Equiangular,
+            cfg.uniqueness_ratio,
             out,
         );
     } else {
@@ -1293,7 +1388,7 @@ fn solve_sgm_pass(
             nd,
             p1: cfg.p1,
             p2: cfg.p2,
-            ref_raw,
+            ref_raw: guide_ref,
             p2_lut: &lut32,
             adaptive_p2,
         };
@@ -1304,6 +1399,7 @@ fn solve_sgm_pass(
             nd,
             cfg.min_disp,
             cfg.subpixel_mode == SgmSubpixelMode::Equiangular,
+            cfg.uniqueness_ratio,
             out,
         );
     }
@@ -2020,6 +2116,111 @@ mod tests {
             (dst[3 * w + 3] - 12.0).abs() < 1e-4,
             "bilateral median blurred edge: {}",
             dst[3 * w + 3]
+        );
+    }
+
+    #[test]
+    fn sgm_weber_log_and_uniqueness_ratio() {
+        // WeberLog edge-adaptive P2 and uniqueness_ratio produce clean disparity & reject ambiguity.
+        let (l_img, r_img) = make_sgm_parity_pair(36, 28);
+        let d_weber = stereo_sgm(
+            &l_img,
+            &r_img,
+            SgmConfig {
+                num_disp: 12,
+                edge_mode: SgmEdgeMode::WeberLog,
+                uniqueness_ratio: 5,
+                ..SgmConfig::high_quality()
+            },
+        );
+        assert_eq!(d_weber.len(), 36 * 28);
+        assert!(d_weber.iter().any(|v| v.is_finite()));
+        // Direct exact unit test of Hirschmüller uniqueness ratio on both u16 and u32 WTA paths:
+        // pixel 0: ambiguous non-adjacent minimum (d=0: 100, d=4: 110 -> 110*100 <= 100*120 -> NaN)
+        // pixel 1: clear unique minimum (d=2: 100, neighbors 105, non-adjacent >= 150 -> valid)
+        // pixel 2: exact zero tie (d=0: 0, d=3: 0 -> 0 <= 0 -> NaN)
+        let agg16: Vec<u16> = vec![
+            100, 140, 150, 160, 110, 170, // pixel 0: ambiguous at d=4
+            200, 105, 100, 105, 150, 160, // pixel 1: unique at d=2
+            0, 10, 10, 0, 10, 10, // pixel 2: exact 0-cost tie
+        ];
+        let mut out16 = vec![0.0_f32; 3];
+        wta_subpixel_u16_into(&agg16, 3, 6, 0, false, 20, &mut out16);
+        assert!(out16[0].is_nan(), "ambiguous d=0/d=4 should be rejected");
+        assert!(
+            (out16[1] - 2.0).abs() < 1e-4,
+            "unique d=2 should survive: {}",
+            out16[1]
+        );
+        assert!(out16[2].is_nan(), "exact 0-cost tie should be rejected");
+        let agg32: Vec<u32> = agg16.iter().map(|&v| u32::from(v)).collect();
+        let mut out32 = vec![0.0_f32; 3];
+        wta_subpixel_u32_into(&agg32, 3, 6, 0, false, 20, &mut out32);
+        assert!(out32[0].is_nan() && (out32[1] - 2.0).abs() < 1e-4 && out32[2].is_nan());
+
+        // End-to-end ambiguity check: an untextured central wall (x in 20..36) flanked by textured
+        // surfaces at d=6 (left) and d=2 (right) causes symmetric 8-path cost ties (d=2 vs d=6) in
+        // the flat middle; uniqueness_ratio > 0 must reject the ambiguous central region.
+        let (pw, ph) = (56usize, 24usize);
+        let mut per_l = vec![128u8; pw * ph];
+        let mut per_r = vec![128u8; pw * ph];
+        let tex = |x: usize, y: usize| -> u8 {
+            (((x.wrapping_mul(53) ^ y.wrapping_mul(97)) & 0x7f) + 64) as u8
+        };
+        for y in 0..ph {
+            for x in 0..20 {
+                let v = tex(x, y);
+                per_l[y * pw + x] = v;
+                if x >= 6 {
+                    per_r[y * pw + (x - 6)] = v;
+                }
+            }
+            for x in 36..pw {
+                let v = tex(x, y);
+                per_l[y * pw + x] = v;
+                per_r[y * pw + (x - 2)] = v;
+            }
+        }
+        let img_l = GrayImage::from_raw(pw as u32, ph as u32, per_l).unwrap();
+        let img_r = GrayImage::from_raw(pw as u32, ph as u32, per_r).unwrap();
+        let d_no_uniq = stereo_sgm(
+            &img_l,
+            &img_r,
+            SgmConfig {
+                num_disp: 12,
+                ad_weight: 1,
+                lr_check_max_diff: None,
+                uniqueness_ratio: 0,
+                median_filter: false,
+                speckle_window: 0,
+                ..SgmConfig::default()
+            },
+        );
+        let d_uniq = stereo_sgm(
+            &img_l,
+            &img_r,
+            SgmConfig {
+                num_disp: 12,
+                ad_weight: 1,
+                lr_check_max_diff: None,
+                uniqueness_ratio: 15,
+                median_filter: false,
+                speckle_window: 0,
+                ..SgmConfig::default()
+            },
+        );
+        let mid_valid = |d: &[f32]| -> usize {
+            (4..ph - 4)
+                .flat_map(|y| (22..34).map(move |x| d[y * pw + x]))
+                .filter(|v| v.is_finite())
+                .count()
+        };
+        let valid_no_uniq = mid_valid(&d_no_uniq);
+        let valid_uniq = mid_valid(&d_uniq);
+        assert_eq!(valid_no_uniq, 16 * 12);
+        assert!(
+            valid_uniq < valid_no_uniq * 8 / 10,
+            "expected uniqueness_ratio=15 to reject ambiguous untextured center band: {valid_uniq} vs {valid_no_uniq}"
         );
     }
 }

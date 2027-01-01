@@ -168,6 +168,7 @@ fn pixel_seed(base: u64, phase: u64, x: usize, y: usize) -> u64 {
 struct PreparedSourceView<'a> {
     raw: &'a [u8],
     depth: Option<&'a [f32]>,
+    back_uv_range: Option<(usize, usize)>,
     w: usize,
     h: usize,
     rel_r: FixedMatrix<f64, 3, 3>,
@@ -180,6 +181,7 @@ struct PatchMatchContext<'a, C: CameraModel<f64>> {
     ref_raw: &'a [u8],
     ref_stats: &'a [(f64, f64)],
     sources: Vec<PreparedSourceView<'a>>,
+    src_back_uvs: &'a [[f32; 2]],
     w: usize,
     h: usize,
     rays: Vec<Option<Vector3<f64>>>,
@@ -319,42 +321,36 @@ fn eval_slanted_zncc_single<C: CameraModel<f64>>(
 }
 
 #[inline]
-fn sample_depth_src(depth: &[f32], w: usize, h: usize, x: f64, y: f64) -> Option<f64> {
+fn sample_back_uv(back_uvs: &[[f32; 2]], w: usize, h: usize, x: f64, y: f64) -> Option<(f64, f64)> {
     if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || w == 0 || h == 0 {
         return None;
     }
-    if x >= (w - 1) as f64 || y >= (h - 1) as f64 {
-        let nx = x.round().clamp(0.0, (w - 1) as f64) as usize;
-        let ny = y.round().clamp(0.0, (h - 1) as f64) as usize;
-        let dn = f64::from(*depth.get(ny * w + nx)?);
-        return (dn.is_finite() && dn > 0.0).then_some(dn);
+    let wf = (w - 1) as f64;
+    let hf = (h - 1) as f64;
+    if x > wf || y > hf {
+        return None;
     }
     let x0 = x.floor() as usize;
     let y0 = y.floor() as usize;
-    let row0 = y0 * w + x0;
-    let d00 = f64::from(*depth.get(row0)?);
-    let d10 = f64::from(*depth.get(row0 + 1)?);
-    let d01 = f64::from(*depth.get(row0 + w)?);
-    let d11 = f64::from(*depth.get(row0 + w + 1)?);
-    if d00.is_finite()
-        && d00 > 0.0
-        && d10.is_finite()
-        && d10 > 0.0
-        && d01.is_finite()
-        && d01 > 0.0
-        && d11.is_finite()
-        && d11 > 0.0
-    {
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let p00 = *back_uvs.get(y0 * w + x0)?;
+    let p10 = *back_uvs.get(y0 * w + x1)?;
+    let p01 = *back_uvs.get(y1 * w + x0)?;
+    let p11 = *back_uvs.get(y1 * w + x1)?;
+    if p00[0] > -1e8 && p10[0] > -1e8 && p01[0] > -1e8 && p11[0] > -1e8 {
         let fx = x - x0 as f64;
         let fy = y - y0 as f64;
-        let top = d00 * (1.0 - fx) + d10 * fx;
-        let bot = d01 * (1.0 - fx) + d11 * fx;
-        return Some(top * (1.0 - fy) + bot * fy);
+        let bx = (f64::from(p00[0]) * (1.0 - fx) + f64::from(p10[0]) * fx) * (1.0 - fy)
+            + (f64::from(p01[0]) * (1.0 - fx) + f64::from(p11[0]) * fx) * fy;
+        let by = (f64::from(p00[1]) * (1.0 - fx) + f64::from(p10[1]) * fx) * (1.0 - fy)
+            + (f64::from(p01[1]) * (1.0 - fx) + f64::from(p11[1]) * fx) * fy;
+        return Some((bx, by));
     }
-    let nx = x.round().clamp(0.0, (w - 1) as f64) as usize;
-    let ny = y.round().clamp(0.0, (h - 1) as f64) as usize;
-    let dn = f64::from(*depth.get(ny * w + nx)?);
-    (dn.is_finite() && dn > 0.0).then_some(dn)
+    let nx = x.round().clamp(0.0, wf) as usize;
+    let ny = y.round().clamp(0.0, hf) as usize;
+    let pn = *back_uvs.get(ny * w + nx)?;
+    (pn[0] > -1e8).then_some((f64::from(pn[0]), f64::from(pn[1])))
 }
 
 #[inline]
@@ -369,25 +365,22 @@ fn eval_source_score<C: CameraModel<f64>>(
     if ctx.gc_weight <= 0.0 {
         return Some(photo);
     }
-    let Some(s_depth) = src.depth else {
+    let Some((b_start, b_end)) = src.back_uv_range else {
         return Some(photo);
     };
     let p_ref = ray0 * z;
     let p_src = src.rel_r * p_ref + src.rel_t;
     let err = if let Some(uv_s) = ctx.cam.project(p_src)
-        && let Some(d_s) = sample_depth_src(s_depth, src.w, src.h, uv_s.x, uv_s.y)
-        && let Some(ray_s) = ctx.cam.unproject(uv_s)
-        && ray_s.z > 1e-6
-    {
-        let p_s = ray_s * (d_s / ray_s.z);
-        let p_back = src.rel_r.transpose() * (p_s - src.rel_t);
-        if let Some(uv_b) = ctx.cam.project(p_back) {
-            (uv_b.x - query.cx as f64)
-                .hypot(uv_b.y - query.cy as f64)
-                .min(ctx.gc_max_reproj)
-        } else {
-            ctx.gc_max_reproj
-        }
+        && let Some((bx, by)) = sample_back_uv(
+            &ctx.src_back_uvs[b_start..b_end],
+            src.w,
+            src.h,
+            uv_s.x,
+            uv_s.y,
+        ) {
+        (bx - query.cx as f64)
+            .hypot(by - query.cy as f64)
+            .min(ctx.gc_max_reproj)
     } else {
         ctx.gc_max_reproj
     };
@@ -490,6 +483,9 @@ impl Default for PlaneState {
 pub struct PatchMatchWorkspace {
     rays: Vec<Option<Vector3<f64>>>,
     ref_stats: Vec<(f64, f64)>,
+    sat_i: Vec<u64>,
+    sat_i2: Vec<u64>,
+    src_back_uvs: Vec<[f32; 2]>,
     active: Vec<bool>,
     state: Vec<PlaneState>,
     next_state: Vec<PlaneState>,
@@ -541,6 +537,7 @@ pub fn patchmatch_mvs_with_workspace<C: CameraModel<f64> + Sync, M: MaskPredicat
             PreparedSourceView {
                 raw: sv.image.as_raw(),
                 depth: None,
+                back_uv_range: None,
                 w: sv.image.width() as usize,
                 h: sv.image.height() as usize,
                 rel_r,
@@ -591,6 +588,7 @@ pub fn patchmatch_mvs_geometric_with_workspace<
             PreparedSourceView {
                 raw: sv.image.as_raw(),
                 depth,
+                back_uv_range: None,
                 w: sv.image.width() as usize,
                 h: sv.image.height() as usize,
                 rel_r,
@@ -623,7 +621,7 @@ pub fn patchmatch_mvs_geometric_with_workspace<
 fn patchmatch_mvs_core<C: CameraModel<f64> + Sync, M: MaskPredicate + Sync>(
     cam: &C,
     ref_img: &GrayImage,
-    prepared_sources: Vec<PreparedSourceView<'_>>,
+    mut prepared_sources: Vec<PreparedSourceView<'_>>,
     mask: &M,
     cfg: PatchMatchConfig,
     gc: (Option<&PatchMatchResult>, f64, f64),
@@ -703,14 +701,36 @@ fn patchmatch_mvs_core<C: CameraModel<f64> + Sync, M: MaskPredicate + Sync>(
         }
     }
 
-    // Precompute per-pixel reference patch `(mean, std)` once and deactivate flat/textureless
-    // patches (e.g., uniform backgrounds) where ZNCC variance is zero.
+    // Precompute per-pixel reference patch `(mean, std)` in O(W * H) via 2-D integer summed-area
+    // tables (exact integer sums eliminate catastrophic cancellation and cut work by (2r+1)^2).
     let ref_raw = ref_img.as_raw();
     let min_std = if cfg.min_patch_std.is_finite() && cfg.min_patch_std >= 0.0 {
         cfg.min_patch_std
     } else {
         1e-3
     };
+    let sat_w = w + 1;
+    let sat_len = sat_w * (h + 1);
+    let mut sat_i = core::mem::take(&mut ws.sat_i);
+    sat_i.clear();
+    sat_i.resize(sat_len, 0);
+    let mut sat_i2 = core::mem::take(&mut ws.sat_i2);
+    sat_i2.clear();
+    sat_i2.resize(sat_len, 0);
+    for y in 0..h {
+        let mut rs = 0u64;
+        let mut rs2 = 0u64;
+        let r_prev = y * sat_w;
+        let r_cur = (y + 1) * sat_w;
+        let src_row = &ref_raw[y * w..(y + 1) * w];
+        for x in 0..w {
+            let v = u64::from(src_row[x]);
+            rs += v;
+            rs2 += v * v;
+            sat_i[r_cur + x + 1] = sat_i[r_prev + x + 1] + rs;
+            sat_i2[r_cur + x + 1] = sat_i2[r_prev + x + 1] + rs2;
+        }
+    }
     let mut ref_stats = core::mem::take(&mut ws.ref_stats);
     ref_stats.clear();
     ref_stats.resize(n_pix, (0.0_f64, 0.0_f64));
@@ -718,21 +738,18 @@ fn patchmatch_mvs_core<C: CameraModel<f64> + Sync, M: MaskPredicate + Sync>(
     let inv_patch_n = 1.0 / (side * side);
     for y in rad..h.saturating_sub(rad) {
         let row_idx = y * w;
+        let y0 = (y - rad) * sat_w;
+        let y1 = (y + rad + 1) * sat_w;
         for x in rad..w.saturating_sub(rad) {
             let idx = row_idx + x;
             if !active[idx] {
                 continue;
             }
-            let mut sr = 0.0_f64;
-            let mut srr = 0.0_f64;
-            for py in (y - rad)..=(y + rad) {
-                let prow = py * w;
-                for px in (x - rad)..=(x + rad) {
-                    let v = f64::from(ref_raw[prow + px]);
-                    sr += v;
-                    srr += v * v;
-                }
-            }
+            let x0 = x - rad;
+            let x1 = x + rad + 1;
+            let sr = (sat_i[y1 + x1] + sat_i[y0 + x0] - sat_i[y1 + x0] - sat_i[y0 + x1]) as f64;
+            let srr =
+                (sat_i2[y1 + x1] + sat_i2[y0 + x0] - sat_i2[y1 + x0] - sat_i2[y0 + x1]) as f64;
             let mean = sr * inv_patch_n;
             let std = (srr * inv_patch_n - mean * mean).max(0.0).sqrt();
             if std <= min_std {
@@ -743,12 +760,75 @@ fn patchmatch_mvs_core<C: CameraModel<f64> + Sync, M: MaskPredicate + Sync>(
         }
     }
 
+    // Precompute exact f64 source-to-reference back-projection UV maps once per source view
+    // for Pass-2 GC (eliminates millions of inner-loop `cam.unproject` calls & matches GPU).
+    let mut src_back_uvs = core::mem::take(&mut ws.src_back_uvs);
+    src_back_uvs.clear();
+    if gc_weight > 0.0 {
+        let total_d: usize = prepared_sources
+            .iter()
+            .map(|s| s.depth.map_or(0, <[f32]>::len))
+            .sum();
+        src_back_uvs.reserve(total_d);
+        for sv in &mut prepared_sources {
+            let Some(d_slice) = sv.depth else {
+                continue;
+            };
+            let sn = sv.w.saturating_mul(sv.h);
+            let start = src_back_uvs.len();
+            src_back_uvs.resize(start + sn, [-1e9_f32, -1e9_f32]);
+            let rel_r_t = sv.rel_r.transpose();
+            let rel_t = sv.rel_t;
+            let sw = sv.w;
+            let same_dims = sw == w && sv.h == h;
+            let rays_ref: &[Option<Vector3<f64>>] = &rays;
+            moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
+                &mut src_back_uvs[start..start + sn],
+                sw.max(1),
+                |sy, out_row| {
+                    let yf = sy as f64;
+                    let row = sy * sw;
+                    for (sx, slot) in out_row.iter_mut().enumerate().take(sw) {
+                        let d_src = d_slice[row + sx];
+                        if !d_src.is_finite() || d_src <= 0.0 {
+                            continue;
+                        }
+                        let ray_z1 = if same_dims {
+                            rays_ref[row + sx]
+                        } else {
+                            cam.unproject(Point2::new(sx as f64, yf))
+                                .filter(|r| {
+                                    r.x.is_finite()
+                                        && r.y.is_finite()
+                                        && r.z.is_finite()
+                                        && r.z > 1e-6
+                                })
+                                .map(|r| r * (1.0 / r.z))
+                        };
+                        if let Some(ray_s) = ray_z1 {
+                            let p_s = ray_s * f64::from(d_src);
+                            let p_back = rel_r_t * (p_s - rel_t);
+                            if let Some(uv_b) = cam.project(p_back)
+                                && uv_b.x.is_finite()
+                                && uv_b.y.is_finite()
+                            {
+                                *slot = [uv_b.x as f32, uv_b.y as f32];
+                            }
+                        }
+                    }
+                },
+            );
+            sv.back_uv_range = Some((start, start + sn));
+        }
+    }
+
     let use_bilateral = cfg.bilateral_gamma.is_finite() && cfg.bilateral_gamma > 0.0;
     let ctx = PatchMatchContext {
         cam,
         ref_raw,
         ref_stats: &ref_stats,
         sources: prepared_sources,
+        src_back_uvs: &src_back_uvs,
         w,
         h,
         rays,
@@ -955,6 +1035,9 @@ fn patchmatch_mvs_core<C: CameraModel<f64> + Sync, M: MaskPredicate + Sync>(
     }
     ws.rays = ctx.rays;
     ws.ref_stats = ref_stats;
+    ws.sat_i = sat_i;
+    ws.sat_i2 = sat_i2;
+    ws.src_back_uvs = src_back_uvs;
     ws.active = active;
     ws.state = state;
     ws.next_state = next_state;
@@ -1284,11 +1367,13 @@ mod tests {
             sources: vec![PreparedSourceView {
                 raw: &src_raw,
                 depth: None,
+                back_uv_range: None,
                 w,
                 h,
                 rel_r: CameraPose::identity().r,
                 rel_t: Vector3::zeros(),
             }],
+            src_back_uvs: &[],
             w,
             h,
             rays,
@@ -1334,11 +1419,13 @@ mod tests {
             sources: vec![PreparedSourceView {
                 raw: &raw,
                 depth: None,
+                back_uv_range: None,
                 w,
                 h,
                 rel_r: CameraPose::identity().r,
                 rel_t: Vector3::new(0.1, 0.0, 0.0),
             }],
+            src_back_uvs: &[],
             w,
             h,
             rays,

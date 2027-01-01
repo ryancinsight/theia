@@ -16,7 +16,10 @@ use theia::core::{
     Reflect101, so3_exp,
 };
 use theia::features::{detect_fast9, extract_orb};
-use theia::imgproc::{canny, gaussian_blur, resize_area_gray};
+use theia::imgproc::{
+    ContrastFitnessConfig, GreyWolfOptimizer, RetinexConfig, auto_enhance_contrast_with, canny,
+    clahe, gaussian_blur, resize_area_gray, retinex_msr_gray,
+};
 use theia::mvs::{SgmConfig, stereo_sgm};
 use theia::sfm::{BaObservation, BundleAdjuster, DenseCholesky, IterativePcg, SparseLu};
 
@@ -38,6 +41,25 @@ fn bench_imgproc(c: &mut Criterion) {
     });
     c.bench_function("canny_256", |b| {
         b.iter(|| canny(black_box(&img), 40.0, 100.0, 1.0));
+    });
+    c.bench_function("clahe_256", |b| {
+        b.iter(|| clahe(black_box(&img), 8, 8, 2.5));
+    });
+    c.bench_function("retinex_msr_256", |b| {
+        b.iter(|| retinex_msr_gray(black_box(&img), RetinexConfig::default()));
+    });
+    c.bench_function("auto_enhance_gwo_256", |b| {
+        b.iter(|| {
+            auto_enhance_contrast_with(
+                black_box(&img),
+                GreyWolfOptimizer {
+                    pack_size: 6,
+                    iterations: 6,
+                },
+                ContrastFitnessConfig::default(),
+                42,
+            )
+        });
     });
 }
 

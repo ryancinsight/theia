@@ -207,3 +207,66 @@ fn color_mesh_vertices_rejects_single_dark_outlier_view() {
     let colors = color_mesh_vertices_occluded(&verts, &norms, &views, 0.1, 4.0);
     assert_eq!(colors[0], [200, 190, 180]);
 }
+
+#[test]
+fn shadow_aware_vertex_coloring_rejects_cast_shadows_and_lifts_dark_side() {
+    let cam = Pinhole::try_new(100.0, 100.0, 16.0, 16.0).unwrap();
+    let lit = RgbImage::from_pixel(32, 32, &[210, 180, 140]).unwrap();
+    let shaded = RgbImage::from_pixel(32, 32, &[70, 60, 46]).unwrap();
+    let pose = CameraPose::new(CameraPose::identity().r, Vector3::new(0.0, 0.0, 40.0));
+    let mk = |rgb| ColorView {
+        pose,
+        cam: &cam,
+        rgb,
+        depth: None,
+        depth_dims: (0, 0),
+    };
+    // 2 shaded views + 2 lit views: upper-quartile quantile (0.68) selects the lit views.
+    let verts = [[0.0, 0.0, 0.0]];
+    let norms = [[0.0, 0.0, -1.0]];
+    let views = [mk(&shaded), mk(&shaded), mk(&lit), mk(&lit)];
+    let cfg = VertexColorConfig::shadow_aware(0.1, 4.0);
+    let cols = color_mesh_vertices_with_config(&verts, &norms, &views, cfg);
+    assert!(
+        cols[0][0] >= 200 && cols[0][1] >= 170,
+        "expected cast-shadow rejection to keep lit albedo, got {:?}",
+        cols[0]
+    );
+
+    // 10 vertices split between a lit half (left) and permanently shaded half (right):
+    // shadow_lift boosts shaded vertices while preserving warm R > G > B chromaticity and lit albedo.
+    let mut split_raw = vec![0u8; 32 * 32 * 3];
+    for y in 0..32 {
+        for x in 0..32 {
+            let off = (y * 32 + x) * 3;
+            let c = if x < 16 {
+                [210, 180, 140]
+            } else {
+                [60, 50, 38]
+            };
+            split_raw[off..off + 3].copy_from_slice(&c);
+        }
+    }
+    let split_rgb = RgbImage::from_raw(32, 32, split_raw).unwrap();
+    let split_view = [mk(&split_rgb)];
+    let mut split_verts = Vec::new();
+    for i in 0..5 {
+        split_verts.push([-3.0 - f64::from(i) * 0.2, 0.0, 0.0]);
+    }
+    for i in 0..5 {
+        split_verts.push([3.0 + f64::from(i) * 0.2, 0.0, 0.0]);
+    }
+    let split_norms = vec![[0.0, 0.0, -1.0]; 10];
+    let lifted = color_mesh_vertices_with_config(
+        &split_verts,
+        &split_norms,
+        &split_view,
+        VertexColorConfig::shadow_aware(0.1, 4.0),
+    );
+    assert_eq!(lifted[0], [210, 180, 140]);
+    assert!(
+        lifted[5][0] > 80 && lifted[5][0] > lifted[5][1] && lifted[5][1] > lifted[5][2],
+        "shadow lift failed or shifted chromaticity: {:?}",
+        lifted[5]
+    );
+}

@@ -305,40 +305,69 @@ impl BlockJacobi6x6Preconditioner {
         let n_full = dim / 6;
         let rem = dim % 6;
         let (vals, cols, row_ptr) = csr.as_parts();
-        self.blocks6.clear();
-        self.blocks6.reserve(n_full);
-        for b in 0..n_full {
-            let base = b * 6;
-            let mut blk = [0.0_f64; 36];
-            for local_r in 0..6 {
-                let row = base + local_r;
-                for p in row_ptr[row]..row_ptr[row + 1] {
-                    let col = cols[p];
-                    if col >= base && col < base + 6 {
-                        blk[local_r * 6 + (col - base)] = vals[p];
+        self.blocks6.resize(n_full, [0.0_f64; 36]);
+        moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
+            &mut self.blocks6,
+            1,
+            |b, blk_slice| {
+                let base = b * 6;
+                let blk = &mut blk_slice[0];
+                let r0_start = row_ptr[base];
+                let r0_end = row_ptr[base + 1];
+                let r0_cols = &cols[r0_start..r0_end];
+                if r0_cols.len() == 1 && r0_cols[0] == base {
+                    // Fixed camera identity block: L = I_6 directly.
+                    blk.fill(0.0);
+                    for d in 0..6 {
+                        let v = vals[row_ptr[base + d]];
+                        blk[d * 6 + d] = if v.is_finite() && v > 1e-18 {
+                            v.sqrt()
+                        } else {
+                            1.0
+                        };
+                    }
+                    return;
+                }
+                let k0 = r0_cols.partition_point(|&c| c < base);
+                if k0 + 6 <= r0_cols.len() && r0_cols[k0] == base && r0_cols[k0 + 5] == base + 5 {
+                    for local_r in 0..6 {
+                        let p = row_ptr[base + local_r] + k0;
+                        blk[local_r * 6..local_r * 6 + 6].copy_from_slice(&vals[p..p + 6]);
+                    }
+                } else {
+                    blk.fill(0.0);
+                    for local_r in 0..6 {
+                        let row = base + local_r;
+                        for p in row_ptr[row]..row_ptr[row + 1] {
+                            let col = cols[p];
+                            if col >= base && col < base + 6 {
+                                blk[local_r * 6 + (col - base)] = vals[p];
+                            }
+                        }
                     }
                 }
-            }
-            for i in 0..6 {
-                for j in (i + 1)..6 {
-                    let sym = 0.5 * (blk[i * 6 + j] + blk[j * 6 + i]);
-                    blk[i * 6 + j] = sym;
-                    blk[j * 6 + i] = sym;
+                for i in 0..6 {
+                    for j in (i + 1)..6 {
+                        let sym = 0.5 * (blk[i * 6 + j] + blk[j * 6 + i]);
+                        blk[i * 6 + j] = sym;
+                        blk[j * 6 + i] = sym;
+                    }
                 }
-            }
-            cholesky_factor_small(&mut blk, 6);
-            self.blocks6.push(blk);
-        }
+                cholesky_factor_small(blk, 6);
+            },
+        );
         self.tail = if rem > 0 && rem <= 9 {
             let base = n_full * 6;
             let mut blk = [0.0_f64; 81];
             for local_r in 0..rem {
                 let row = base + local_r;
-                for p in row_ptr[row]..row_ptr[row + 1] {
-                    let col = cols[p];
-                    if col >= base && col < base + rem {
-                        blk[local_r * rem + (col - base)] = vals[p];
+                let r_cols = &cols[row_ptr[row]..row_ptr[row + 1]];
+                let k0 = r_cols.partition_point(|&c| c < base);
+                for (off, &col) in r_cols[k0..].iter().enumerate() {
+                    if col >= base + rem {
+                        break;
                     }
+                    blk[local_r * rem + (col - base)] = vals[row_ptr[row] + k0 + off];
                 }
             }
             for i in 0..rem {
@@ -547,8 +576,10 @@ struct BlockCsrSchur {
     intr_off: usize,
     blk_row_ptr: Vec<usize>,
     blk_cols: Vec<usize>,
-    /// Optional O(1) `(ci, cj) -> block_pos` LUT when `n_cams <= 256` (<= 256 KB).
-    blk_lut: Vec<u32>,
+    /// Compact O(1) `(ci, cj) -> block_pos` LUT when `n_cams <= 512` (<= 512 KB).
+    blk_lut: Vec<u16>,
+    /// Precomputed CSR column offset of each camera's own `6×6` diagonal block (O(1) damping).
+    diag_block_off: Vec<usize>,
     free_cam_rank: Vec<usize>,
     n_free_cams: usize,
     active_intr_rank: [usize; 9],
@@ -791,18 +822,27 @@ impl BlockCsrSchur {
         }
 
         let (blk_row_ptr, blk_cols) = build_covisibility_blocks(n_cams, fixed_cameras, pt_csr);
-        let blk_lut = if n_cams <= 256 {
-            let mut lut = vec![u32::MAX; n_cams * n_cams];
+        let blk_lut = if n_cams <= 512 {
+            let mut lut = vec![u16::MAX; n_cams * n_cams];
             for ci in 0..n_cams {
                 let nbrs = &blk_cols[blk_row_ptr[ci]..blk_row_ptr[ci + 1]];
                 for (pos, &cj) in nbrs.iter().enumerate() {
-                    lut[ci * n_cams + cj] = pos as u32;
+                    lut[ci * n_cams + cj] = pos as u16;
                 }
             }
             lut
         } else {
             Vec::new()
         };
+        let mut diag_block_off = vec![0usize; n_cams];
+        for (ci, slot) in diag_block_off.iter_mut().enumerate() {
+            if !fixed_cameras[ci] {
+                *slot = blk_cols[blk_row_ptr[ci]..blk_row_ptr[ci + 1]]
+                    .binary_search(&ci)
+                    .unwrap_or(0)
+                    * 6;
+            }
+        }
 
         let spec = CsrBuildInput {
             dim,
@@ -821,6 +861,7 @@ impl BlockCsrSchur {
             blk_row_ptr,
             blk_cols,
             blk_lut,
+            diag_block_off,
             free_cam_rank,
             n_free_cams,
             active_intr_rank,
@@ -844,10 +885,7 @@ impl BlockCsrSchur {
                     rhs[idx] = 0.0;
                 }
             } else {
-                let diag_off = self.blk_cols[self.blk_row_ptr[ci]..self.blk_row_ptr[ci + 1]]
-                    .binary_search(&ci)
-                    .unwrap_or(0)
-                    * 6;
+                let diag_off = self.diag_block_off[ci];
                 for a in 0..6 {
                     let idx = ci * 6 + a;
                     vals[rp[idx] + diag_off + a] += spec.lambda * (spec.u_diag[idx].abs() + 1.0);
@@ -880,7 +918,7 @@ enum ReducedSchurLayout<'a> {
         intr_off: usize,
         blk_row_ptr: &'a [usize],
         blk_cols: &'a [usize],
-        blk_lut: &'a [u32],
+        blk_lut: &'a [u16],
         free_cam_rank: &'a [usize],
         n_free_cams: usize,
         active_intr_rank: &'a [usize; 9],
@@ -894,12 +932,12 @@ impl ReducedSchurLayout<'_> {
         n_cams: usize,
         blk_row_ptr: &[usize],
         blk_cols: &[usize],
-        blk_lut: &[u32],
+        blk_lut: &[u16],
         ci: usize,
         cj: usize,
     ) -> usize {
         if !blk_lut.is_empty() {
-            return blk_lut[ci * n_cams + cj] as usize;
+            return usize::from(blk_lut[ci * n_cams + cj]);
         }
         let row = &blk_cols[blk_row_ptr[ci]..blk_row_ptr[ci + 1]];
         row.binary_search(&cj).unwrap_or(0)
@@ -1491,6 +1529,63 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
         self.optimize_multi_camera_with_fixed_cameras(cams, poses, points, obs, &fixed)
     }
 
+    #[inline]
+    fn cam_jacobian_and_u_block(
+        jp: &FixedMatrix<f64, 2, 3>,
+        w_jp: &FixedMatrix<f64, 2, 3>,
+        p_rot: Vector3<f64>,
+    ) -> ([[f64; 6]; 2], FixedMatrix<f64, 6, 6>) {
+        let (px, py, pz) = (p_rot.x, p_rot.y, p_rot.z);
+        // J_cam = [ -(J_p * [p_rot]_x) | J_p ]
+        let jc = [
+            [
+                jp[(0, 2)] * py - jp[(0, 1)] * pz,
+                jp[(0, 0)] * pz - jp[(0, 2)] * px,
+                jp[(0, 1)] * px - jp[(0, 0)] * py,
+                jp[(0, 0)],
+                jp[(0, 1)],
+                jp[(0, 2)],
+            ],
+            [
+                jp[(1, 2)] * py - jp[(1, 1)] * pz,
+                jp[(1, 0)] * pz - jp[(1, 2)] * px,
+                jp[(1, 1)] * px - jp[(1, 0)] * py,
+                jp[(1, 0)],
+                jp[(1, 1)],
+                jp[(1, 2)],
+            ],
+        ];
+        let wjc = [
+            [
+                w_jp[(0, 2)] * py - w_jp[(0, 1)] * pz,
+                w_jp[(0, 0)] * pz - w_jp[(0, 2)] * px,
+                w_jp[(0, 1)] * px - w_jp[(0, 0)] * py,
+                w_jp[(0, 0)],
+                w_jp[(0, 1)],
+                w_jp[(0, 2)],
+            ],
+            [
+                w_jp[(1, 2)] * py - w_jp[(1, 1)] * pz,
+                w_jp[(1, 0)] * pz - w_jp[(1, 2)] * px,
+                w_jp[(1, 1)] * px - w_jp[(1, 0)] * py,
+                w_jp[(1, 0)],
+                w_jp[(1, 1)],
+                w_jp[(1, 2)],
+            ],
+        ];
+        let mut u_blk = FixedMatrix::<f64, 6, 6>::zeros();
+        for a in 0..6 {
+            let j0a = jc[0][a];
+            let j1a = jc[1][a];
+            for b in a..6 {
+                let v = j0a * wjc[0][b] + j1a * wjc[1][b];
+                u_blk[(a, b)] = v;
+                u_blk[(b, a)] = v;
+            }
+        }
+        (jc, u_blk)
+    }
+
     /// Assemble pose-only Schur blocks for point range `out.p_start..out.p_end`.
     fn assemble_pose_chunk(
         inp: &PoseChunkInputs<'_, C, L>,
@@ -1523,35 +1618,31 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 let r = FixedVector::new([o.uv.x - proj.x, o.uv.y - proj.y]);
                 let (wt, [w00, w01, w11]) = inp.loss.triggs_weight_2x2(r[0], r[1]);
                 let w_mat = FixedMatrix::from_rows([[w00, w01], [w01, w11]]);
+                let w_jp = w_mat * jp;
                 let j_pt = jp * pose.r;
+                let w_j_pt = w_jp * pose.r;
                 let jt_p = j_pt.transpose();
-                let w_j_pt = w_mat * j_pt;
                 vp += jt_p * w_j_pt;
                 gp += jt_p * (r * wt);
                 if inp.fixed_cameras[o.camera_idx] {
                     continue;
                 }
-                let neg_jp_px = -(jp * FixedMatrix::cross_matrix(p_rot));
-                let mut j_cam = FixedMatrix::<f64, 2, 6>::zeros();
-                for row in 0..2 {
-                    for col in 0..3 {
-                        j_cam[(row, col)] = neg_jp_px[(row, col)];
-                        j_cam[(row, col + 3)] = jp[(row, col)];
-                    }
-                }
-                let jt_c = j_cam.transpose();
-                let u_blk = jt_c * (w_mat * j_cam);
+                let (jc, u_blk) = Self::cam_jacobian_and_u_block(&jp, &w_jp, p_rot);
                 let c_off = o.camera_idx * 6;
                 for a in 0..6 {
                     out.u_diag[c_off + a] += u_blk[(a, a)];
+                    out.rhs[c_off + a] += (jc[0][a] * r[0] + jc[1][a] * r[1]) * wt;
                 }
                 inp.layout
                     .add_cam_block(out.vals, o.camera_idx, o.camera_idx, &u_blk, 1.0);
-                let gc_blk = jt_c * (r * wt);
+                let mut w_blk = FixedMatrix::<f64, 6, 3>::zeros();
                 for a in 0..6 {
-                    out.rhs[c_off + a] += gc_blk[a];
+                    let j0a = jc[0][a];
+                    let j1a = jc[1][a];
+                    for col in 0..3 {
+                        w_blk[(a, col)] = j0a * w_j_pt[(0, col)] + j1a * w_j_pt[(1, col)];
+                    }
                 }
-                let w_blk = jt_c * w_j_pt;
                 if let Some((_, existing)) =
                     out.w_tmp.iter_mut().find(|(ci, _)| *ci == o.camera_idx)
                 {
@@ -1651,7 +1742,7 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
         let val_len = reduced.val_len();
 
         // Bound parallel worker scratch (<= 8 workers, <= 32 MB total reduced-system scratch).
-        let max_chunks_by_mem = (2 * 1024 * 1024 / val_len.max(1)).clamp(1, 8);
+        let max_chunks_by_mem = (4 * 1024 * 1024 / val_len.max(1)).clamp(1, 8);
         let n_chunks = if obs.len() >= 2_048 && n_pts >= 64 {
             max_chunks_by_mem
         } else {
@@ -2173,7 +2264,7 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
         let cam_dim = reduced.dim();
         let val_len = reduced.val_len();
 
-        let max_chunks_by_mem = (2 * 1024 * 1024 / val_len.max(1)).clamp(1, 8);
+        let max_chunks_by_mem = (4 * 1024 * 1024 / val_len.max(1)).clamp(1, 8);
         let n_chunks = if obs.len() >= 2_048 && n_pts >= 64 {
             max_chunks_by_mem
         } else {

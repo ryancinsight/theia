@@ -459,33 +459,68 @@ fn downsample_avg2_f32_into(src: &[f32], w: usize, h: usize, dst: &mut Vec<f32>)
     (nw, nh)
 }
 
-fn upsample_2x_bilinear_f32(raw: &[u8], w: usize, h: usize) -> Vec<f32> {
+/// Reusable scratch buffers for zero-churn repeated [`extract_dog_sift_with_workspace`] calls
+/// across multi-view image bursts.
+#[derive(Clone, Debug, Default)]
+pub struct DogSiftWorkspace {
+    base_plane: Vec<f32>,
+    tmp: Vec<f32>,
+    oct_input: Vec<f32>,
+    next_oct_buf: Vec<f32>,
+    gauss: Vec<Vec<f32>>,
+    dogs: Vec<Vec<f32>>,
+}
+
+impl DogSiftWorkspace {
+    /// Construct an empty reusable `DoG`-SIFT workspace.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DogCandidate {
+    rs: usize,
+    sub_x: f32,
+    sub_y: f32,
+    kx: f64,
+    ky: f64,
+    sigma_oct: f32,
+    score: f32,
+}
+
+fn fill_upsample_2x_bilinear_f32(raw: &[u8], w: usize, h: usize, out: &mut Vec<f32>) {
     let nw = w * 2;
     let nh = h * 2;
     let inv255 = 1.0 / 255.0_f32;
-    let mut out = vec![0.0_f32; nw * nh];
+    out.resize(nw * nh, 0.0);
     let w_max = (w - 1) as f32;
     let h_max = (h - 1) as f32;
-    for y in 0..nh {
-        let sy = ((y as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, h_max);
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(h - 1);
-        let fy = sy - y0 as f32;
-        let row_out = y * nw;
-        for x in 0..nw {
-            let sx = ((x as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, w_max);
-            let x0 = sx.floor() as usize;
-            let x1 = (x0 + 1).min(w - 1);
-            let fx = sx - x0 as f32;
-            let a = f32::from(raw[y0 * w + x0]);
-            let b = f32::from(raw[y0 * w + x1]);
-            let c = f32::from(raw[y1 * w + x0]);
-            let d = f32::from(raw[y1 * w + x1]);
-            let v = (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c * (1.0 - fx) + d * fx) * fy;
-            out[row_out + x] = v * inv255;
-        }
-    }
-    out
+    moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
+        &mut out[..nw * nh],
+        nw,
+        |y, out_row| {
+            let sy = ((y as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, h_max);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(h - 1);
+            let fy = sy - y0 as f32;
+            let r0 = &raw[y0 * w..(y0 + 1) * w];
+            let r1 = &raw[y1 * w..(y1 + 1) * w];
+            for (x, slot) in out_row.iter_mut().enumerate().take(nw) {
+                let sx = ((x as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, w_max);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(w - 1);
+                let fx = sx - x0 as f32;
+                let a = f32::from(r0[x0]);
+                let b = f32::from(r0[x1]);
+                let c = f32::from(r1[x0]);
+                let d = f32::from(r1[x1]);
+                let v = (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c * (1.0 - fx) + d * fx) * fy;
+                *slot = v * inv255;
+            }
+        },
+    );
 }
 
 fn solve_3x3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
@@ -687,14 +722,27 @@ fn rotated_root_sift_descriptor(
 }
 
 /// Extract rotation- and scale-invariant Lowe-style Difference-of-Gaussians (`DoG`) `RootSIFT`
-/// features with 3-D quadratic sub-pixel/sub-scale refinement, edge rejection, and dominant
-/// orientation histograms. Reuses separable blur scratch buffers across all scales and octaves.
+/// features with 3-D quadratic sub-pixel/sub-scale refinement, edge rejection, and parallelized
+/// dominant-orientation + descriptor extraction.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn extract_dog_sift<M: MaskPredicate>(
     img: &GrayImage,
     cfg: DogSiftConfig,
     mask: &M,
+) -> Vec<SiftFeature> {
+    let mut ws = DogSiftWorkspace::new();
+    extract_dog_sift_with_workspace(img, cfg, mask, &mut ws)
+}
+
+/// Workspace-reusing variant of [`extract_dog_sift`] eliminating cross-view pyramid buffer
+/// allocations across multi-view bursts.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn extract_dog_sift_with_workspace<M: MaskPredicate>(
+    img: &GrayImage,
+    cfg: DogSiftConfig,
+    mask: &M,
+    ws: &mut DogSiftWorkspace,
 ) -> Vec<SiftFeature> {
     let base_w = img.width() as usize;
     let base_h = img.height() as usize;
@@ -707,80 +755,71 @@ pub fn extract_dog_sift<M: MaskPredicate>(
     let edge_thresh = (cfg.edge_ratio + 1.0).powi(2) / cfg.edge_ratio.max(1e-4);
 
     // Account for assumed camera base blur sigma_n = 0.5 (1.0 after 2x bilinear upsampling).
-    let (init_w, init_h, sigma_n_sq, mut base_plane) = if cfg.upsample_2x {
-        (
-            base_w * 2,
-            base_h * 2,
-            1.0_f32,
-            upsample_2x_bilinear_f32(img.as_raw(), base_w, base_h),
-        )
+    let (init_w, init_h, sigma_n_sq) = if cfg.upsample_2x {
+        fill_upsample_2x_bilinear_f32(img.as_raw(), base_w, base_h, &mut ws.base_plane);
+        (base_w * 2, base_h * 2, 1.0_f32)
     } else {
-        (
-            base_w,
-            base_h,
-            0.25_f32,
-            img.as_raw().iter().map(|&v| f32::from(v) / 255.0).collect(),
-        )
+        ws.base_plane.clear();
+        ws.base_plane.reserve(base_w * base_h);
+        ws.base_plane
+            .extend(img.as_raw().iter().map(|&v| f32::from(v) / 255.0));
+        (base_w, base_h, 0.25_f32)
     };
     let init_sigma = (cfg.base_sigma * cfg.base_sigma - sigma_n_sq)
         .max(0.0)
         .sqrt();
-    let mut tmp = Vec::with_capacity(init_w * init_h);
-    let mut oct_input = Vec::with_capacity(init_w * init_h);
     blur_separable_f32(
-        &base_plane,
+        &ws.base_plane,
         init_w,
         init_h,
         init_sigma,
-        &mut tmp,
-        &mut oct_input,
+        &mut ws.tmp,
+        &mut ws.oct_input,
     );
-    base_plane.clear();
 
     let mut cur_w = init_w;
     let mut cur_h = init_h;
     let max_oct = if cfg.octaves == 0 { 4 } else { cfg.octaves } + usize::from(cfg.upsample_2x);
     let mut features = Vec::new();
-    // Reuse Gaussian and DoG plane buffers across octaves to eliminate repeated heap churn.
-    let mut gauss: Vec<Vec<f32>> = (0..n_gauss)
-        .map(|_| Vec::with_capacity(init_w * init_h))
-        .collect();
-    let mut dogs: Vec<Vec<f32>> = (0..(n_gauss - 1))
-        .map(|_| Vec::with_capacity(init_w * init_h))
-        .collect();
-    let mut next_oct_buf = Vec::with_capacity((init_w / 2) * (init_h / 2));
+    if ws.gauss.len() < n_gauss {
+        ws.gauss.resize_with(n_gauss, Vec::new);
+    }
+    if ws.dogs.len() < n_gauss - 1 {
+        ws.dogs.resize_with(n_gauss - 1, Vec::new);
+    }
+    let mut oct_cands: Vec<DogCandidate> = Vec::with_capacity(512);
 
     for oct in 0..max_oct {
         if cur_w < 12 || cur_h < 12 {
             break;
         }
         let n_px = cur_w * cur_h;
-        gauss[0].clear();
-        gauss[0].extend_from_slice(&oct_input[..n_px]);
+        ws.gauss[0].clear();
+        ws.gauss[0].extend_from_slice(&ws.oct_input[..n_px]);
         let mut prev_sigma = cfg.base_sigma;
         for si in 1..n_gauss {
             let target_sigma = cfg.base_sigma * k_step.powi(si as i32);
             let d_sigma = (target_sigma * target_sigma - prev_sigma * prev_sigma)
                 .max(0.0)
                 .sqrt();
-            let (left, right) = gauss.split_at_mut(si);
+            let (left, right) = ws.gauss.split_at_mut(si);
             blur_separable_f32(
                 &left[si - 1][..n_px],
                 cur_w,
                 cur_h,
                 d_sigma,
-                &mut tmp,
+                &mut ws.tmp,
                 &mut right[0],
             );
             prev_sigma = target_sigma;
         }
 
         for si in 0..(n_gauss - 1) {
-            dogs[si].clear();
-            dogs[si].extend(
-                gauss[si + 1][..n_px]
+            ws.dogs[si].clear();
+            ws.dogs[si].extend(
+                ws.gauss[si + 1][..n_px]
                     .iter()
-                    .zip(&gauss[si][..n_px])
+                    .zip(&ws.gauss[si][..n_px])
                     .map(|(&a, &b)| a - b),
             );
         }
@@ -795,10 +834,12 @@ pub fn extract_dog_sift<M: MaskPredicate>(
             f64::from(1u32 << oct)
         };
         let half_shift = cfg.upsample_2x && oct == 0;
+        let dogs_len = n_gauss - 1;
+        oct_cands.clear();
         for si in 1..=s_per_oct {
-            let dm = &dogs[si - 1];
-            let dc = &dogs[si];
-            let dp = &dogs[si + 1];
+            let dm = &ws.dogs[si - 1];
+            let dc = &ws.dogs[si];
+            let dp = &ws.dogs[si + 1];
             for y in 2..(cur_h - 2) {
                 for x in 2..(cur_w - 2) {
                     let idx = y * cur_w + x;
@@ -828,7 +869,6 @@ pub fn extract_dog_sift<M: MaskPredicate>(
                     if !is_max && !is_min {
                         continue;
                     }
-                    // Strictly greater/less than immediate 26 neighbors isn't needed if we refine.
                     let (mut rx, mut ry, mut rs) = (x as isize, y as isize, si as isize);
                     let mut dx_hat = [0.0_f64; 3];
                     let mut refined_val = f64::from(val);
@@ -839,16 +879,16 @@ pub fn extract_dog_sift<M: MaskPredicate>(
                             || rx + 2 >= cur_w as isize
                             || ry + 2 >= cur_h as isize
                             || rs < 1
-                            || rs + 1 >= dogs.len() as isize
+                            || rs + 1 >= dogs_len as isize
                         {
                             break;
                         }
                         let ru = rx as usize;
                         let ruy = ry as usize;
                         let rsu = rs as usize;
-                        let p_c = &dogs[rsu];
-                        let p_m = &dogs[rsu - 1];
-                        let p_p = &dogs[rsu + 1];
+                        let p_c = &ws.dogs[rsu];
+                        let p_m = &ws.dogs[rsu - 1];
+                        let p_p = &ws.dogs[rsu + 1];
                         let c = f64::from(p_c[ruy * cur_w + ru]);
                         let gx =
                             0.5 * f64::from(p_c[ruy * cur_w + ru + 1] - p_c[ruy * cur_w + ru - 1]);
@@ -907,7 +947,6 @@ pub fn extract_dog_sift<M: MaskPredicate>(
                             };
                             refined_val =
                                 c + 0.5 * (gx * dx_hat[0] + gy * dx_hat[1] + gs * dx_hat[2]);
-                            // Edge response rejection via 2x2 Hessian trace^2 / det ratio.
                             let det_h = dxx * dyy - dxy * dxy;
                             let tr_h = dxx + dyy;
                             if det_h > 0.0
@@ -942,46 +981,76 @@ pub fn extract_dog_sift<M: MaskPredicate>(
                         continue;
                     }
                     let sigma_oct = cfg.base_sigma * k_step.powf((rs as f64 + dx_hat[2]) as f32);
-                    let g_plane = &gauss[rs as usize];
-                    let (angles, n_angles) = dominant_orientations(
-                        g_plane,
-                        cur_w,
-                        cur_h,
-                        (rx as f64 + dx_hat[0]) as f32,
-                        (ry as f64 + dx_hat[1]) as f32,
+                    oct_cands.push(DogCandidate {
+                        rs: rs as usize,
+                        sub_x: (rx as f64 + dx_hat[0]) as f32,
+                        sub_y: (ry as f64 + dx_hat[1]) as f32,
+                        kx,
+                        ky,
                         sigma_oct,
-                    );
-                    for &angle in &angles[..n_angles] {
-                        let descriptor = rotated_root_sift_descriptor(
-                            g_plane,
-                            cur_w,
-                            cur_h,
-                            (rx as f64 + dx_hat[0]) as f32,
-                            (ry as f64 + dx_hat[1]) as f32,
-                            sigma_oct,
-                            angle,
-                        );
-                        features.push(SiftFeature {
-                            keypoint: Keypoint {
-                                x: kx,
-                                y: ky,
-                                score: refined_val.abs() as f32,
-                                angle,
-                                octave: oct as u8,
-                            },
-                            descriptor,
-                        });
-                    }
+                        score: refined_val.abs() as f32,
+                    });
                 }
             }
         }
 
+        // Parallelize dominant-orientation + 128-D RootSIFT extraction across all candidates in
+        // this octave (bitwise identical to sequential).
+        let gauss_ref: &[Vec<f32>] = &ws.gauss;
+        let cands_ref: &[DogCandidate] = &oct_cands;
+        let oct_u8 = oct as u8;
+        let extracted: Vec<([Option<SiftFeature>; 4], usize)> =
+            moirai::map_collect_index_with::<moirai::Adaptive, _, _>(cands_ref.len(), |ci| {
+                let c = cands_ref[ci];
+                let g_plane = &gauss_ref[c.rs];
+                let (angles, n_angles) =
+                    dominant_orientations(g_plane, cur_w, cur_h, c.sub_x, c.sub_y, c.sigma_oct);
+                let mut out4 = [None; 4];
+                for (slot, &angle) in out4.iter_mut().zip(&angles[..n_angles]) {
+                    let descriptor = rotated_root_sift_descriptor(
+                        g_plane,
+                        cur_w,
+                        cur_h,
+                        c.sub_x,
+                        c.sub_y,
+                        c.sigma_oct,
+                        angle,
+                    );
+                    *slot = Some(SiftFeature {
+                        keypoint: Keypoint {
+                            x: c.kx,
+                            y: c.ky,
+                            score: c.score,
+                            angle,
+                            octave: oct_u8,
+                        },
+                        descriptor,
+                    });
+                }
+                (out4, n_angles)
+            });
+        for (arr, n_ang) in extracted {
+            for feat in arr.into_iter().take(n_ang).flatten() {
+                features.push(feat);
+            }
+        }
+
         let (nw, nh) = if half_shift {
-            downsample_avg2_f32_into(&gauss[s_per_oct][..n_px], cur_w, cur_h, &mut next_oct_buf)
+            downsample_avg2_f32_into(
+                &ws.gauss[s_per_oct][..n_px],
+                cur_w,
+                cur_h,
+                &mut ws.next_oct_buf,
+            )
         } else {
-            downsample_half_f32_into(&gauss[s_per_oct][..n_px], cur_w, cur_h, &mut next_oct_buf)
+            downsample_half_f32_into(
+                &ws.gauss[s_per_oct][..n_px],
+                cur_w,
+                cur_h,
+                &mut ws.next_oct_buf,
+            )
         };
-        core::mem::swap(&mut oct_input, &mut next_oct_buf);
+        core::mem::swap(&mut ws.oct_input, &mut ws.next_oct_buf);
         cur_w = nw;
         cur_h = nh;
     }
@@ -1113,6 +1182,20 @@ mod dog_sift_tests {
                 "upsample_2x={upsample_2x} blob err={min_err:.4} px (n={})",
                 feats.len()
             );
+        }
+        // Workspace reuse across upsample_2x=false and upsample_2x=true must match stateless exactly.
+        let mut ws = DogSiftWorkspace::new();
+        for upsample_2x in [false, true, false] {
+            let cfg = DogSiftConfig {
+                octaves: 2,
+                contrast_threshold: 0.008,
+                max_features: 20,
+                upsample_2x,
+                ..DogSiftConfig::default()
+            };
+            let a = extract_dog_sift(&img, cfg, &FullFrame);
+            let b = extract_dog_sift_with_workspace(&img, cfg, &FullFrame, &mut ws);
+            assert_eq!(a, b);
         }
     }
 }

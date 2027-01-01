@@ -27,8 +27,9 @@ pub use corners::{
     Keypoint, corner_subpix, detect_fast9, detect_noble, harris_response, shi_tomasi_corners,
 };
 pub use descriptors::{
-    DogSiftConfig, OrbFeature, SiftFeature, extract_dog_sift, extract_orb, extract_sift,
-    hamming_distance, intensity_centroid_angle, l1_distance_128, root_sift_patch,
+    DogSiftConfig, DogSiftWorkspace, OrbFeature, SiftFeature, extract_dog_sift,
+    extract_dog_sift_with_workspace, extract_orb, extract_sift, hamming_distance,
+    intensity_centroid_angle, l1_distance_128, root_sift_patch,
 };
 pub use flow::{
     DisConfig, FarnebackConfig, FloatPlane, Track, calc_optical_flow_dis,

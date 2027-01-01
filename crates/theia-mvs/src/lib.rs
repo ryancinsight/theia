@@ -29,9 +29,12 @@ pub use patchmatch::{
     PatchMatchResult, PatchMatchWorkspace, SourceView, patchmatch_mvs, patchmatch_mvs_geometric,
     patchmatch_mvs_geometric_with_workspace, patchmatch_mvs_with_workspace, patchmatch_stereo,
 };
-pub use sgm::{SgmConfig, SgmSubpixelMode, SgmWorkspace, stereo_sgm, stereo_sgm_with_workspace};
+pub use sgm::{
+    SgmConfig, SgmEdgeMode, SgmSubpixelMode, SgmWorkspace, stereo_sgm, stereo_sgm_with_workspace,
+};
 pub use sparse_tsdf::{
-    ColorView, SparseTsdfConfig, SparseTsdfVolume, clean_mesh_gaia, color_mesh_vertices_occluded,
+    ColorView, SparseTsdfConfig, SparseTsdfVolume, VertexColorConfig, clean_mesh_gaia,
+    color_mesh_vertices_occluded, color_mesh_vertices_with_config,
 };
 pub use texturing::{
     MultiBandBlend, TextureBakeConfig, TextureBlendKernel, TexturedMeshAssets, TexturedMeshPaths,

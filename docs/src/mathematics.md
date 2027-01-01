@@ -63,13 +63,57 @@ $$\underbrace{(U_\lambda - B W_\lambda^{-1} B^\top)}_{S}\,\Delta c = g_c - B W_\
 - `SparseLu` — `leto_ops::application::sparse::SparseLuSolver`
 - `IterativePcg` — `athena_core::Cg` on `athena_leto::LetoBackend` with symmetric Jacobi scaling
 
-## 5. Stereo SGM, TSDF Fusion & Support Plane (`theia_mvs`, `theia_localize`)
+## 5. Stereo SGM, PatchMatch MVS, TSDF Fusion & Support Plane (`theia_mvs`, `theia_localize`)
 
-- **4-path Census SGM:** computes a 24-bit `5×5` Census transform per pixel,
-  Hamming matching cost, and dynamic-programming path aggregation with
-  penalties $(P_1, P_2)$, followed by parabolic subpixel disparity refinement.
-- **TSDF Fusion:** integrates signed truncated depth residuals weighted per
-  voxel and exports triangle surfaces via `gaia-mesh::IndexedMesh`.
-- **Support Plane:** fits the centroid and covariance of planar footprints
-  using `leto_ops::symmetric_eigen_jacobi` (explicitly bypassing `leto#491`
-  on degenerate/isotropic circular point sets).
+- **8-Path AD-Census SGM (`theia_mvs::sgm`):** computes a 24-bit `5×5` (or
+  62-bit `9×7`) Census transform combined with truncated AD or symmetric
+  Birchfield–Tomasi (PAMI 1998) pixel dissimilarity, fused 3-path `u16`
+  scanline DP aggregation with Hirschmüller edge-adaptive $P_2$ (optionally
+  driven by illumination-invariant Weber–Fechner log-luminance gradients
+  $\ln(I/16 + 1)$ to preserve depth discontinuities inside shadows),
+  equiangular subpixel refinement (Haller & Nedevschi, CVPR 2012), optional
+  uniqueness margin filtering, bilateral `3×3` median, L–R consistency, and
+  speckle pruning.
+- **2-Pass Geometric-Consistency Slanted-Plane PatchMatch MVS (`theia_mvs::patchmatch`, `theia_mvs::gpu`):**
+  propagates 3-D plane hypotheses $(z, n)$ via exact plane-induced homography
+  $H = R_{\text{rel}} + (t_{\text{rel}} n^\top) / d_{\text{plane}}$, bilateral
+  ZNCC scoring with $O(WH)$ summed-area table reference statistics, dead-pixel
+  variance culling, cached `f64` unprojection rays, and Pass-2 host-precomputed
+  source-to-reference back-projection UV maps for forward–backward reprojection
+  consistency.
+- **TSDF Fusion & Shadow-Aware Vertex Coloring (`theia_mvs::sparse_tsdf`):**
+  integrates edge-preserving, viewing-angle-weighted signed truncated depth
+  residuals in block-hashed `8×8×8` slabs and exports outward-oriented
+  `gaia::IndexedMesh` surfaces. Multi-view vertex coloring uses stack-buffered
+  $\cos^2\theta$ blending, cast-shadow quantile trimming, and smooth
+  chromaticity-preserving linear-light shadow equalization.
+- **Support Plane (`theia_localize::surface`):** fits the centroid and
+  covariance of planar footprints using `leto_ops::symmetric_eigen_jacobi`
+  (explicitly bypassing `leto#491` on degenerate/isotropic circular point sets).
+
+## 6. Shadow-Aware Contrast Enhancement & Metaheuristic Auto-Tuning (`theia_imgproc::enhance`, `filter`)
+
+- **Zuiderveld CLAHE (`clahe`, `clahe_masked_with_workspace`, `clahe_rgb_lab`):**
+  tile-based clipped histogram equalization with exact uniform Bresenham
+  remainder redistribution (eliminating dark-bin upward bias), optional
+  foreground dark-floor gating (`bg_floor`) so dark turntable backdrops remain
+  noise-free, and CIE $L^*a^*b^*$ lightness-only RGB equalization.
+- **Multi-Scale Retinex (`retinex_msr_gray`, `retinex_msrcp_rgb`):**
+  $$R_{\text{MSR}}(x, y) = \frac{1}{K}\sum_{k=1}^{K} \left[\ln(I(x, y) + 1) - \ln\big((G_{\sigma_k} * I)(x, y) + 1\big)\right]$$
+  evaluated in $O(W H)$ independent of $\sigma_k$ via 3-pass sliding-box
+  Gaussian approximation (Wells 1986 / Kovesi) and Simplest Color Balance
+  quantile stretch, with luminance-preserving CIE $L^*$ remapping (`MSRCP`,
+  Petro et al. 2014).
+- **Adaptive Gamma Correction with Weighting Distribution (`agcwd_gray`, `agcwd_rgb`, Huang et al. 2013):**
+  $$P_w(l) = P_{\max}\left(\frac{P(l) - P_{\min}}{P_{\max} - P_{\min}}\right)^\alpha, \quad \gamma(l) = 1 - \mathrm{CDF}_w(l), \quad T(l) = 255\left(\frac{l}{255}\right)^{\gamma(l)}$$
+- **Deterministic Monomorphized Metaheuristic Contrast Optimizers (`ContrastOptimizer`):**
+  - **Grey Wolf Optimizer (`GreyWolfOptimizer`, Mirjalili et al. 2014):**
+    tracks $(\alpha, \beta, \delta)$ pack leaders with linearly annealed
+    $a(t) = 2(1 - t/T)$ and encirclement updates $X(t+1) = \frac{1}{3}(X_1 + X_2 + X_3)$.
+  - **Bat Algorithm (`BatOptimizer`, Yang 2010):** frequency-tuned echolocation
+    velocity updates, pulse-rate local random walk around $x_*$, and
+    loudness-gated greedy acceptance.
+  Both maximize a shadow-aware perceptual contrast fitness combining foreground
+  Shannon entropy, Munteanu–Rosa Sobel edge richness, shadow-zone local detail
+  recovery, and a clipping penalty, deterministically seeded via Atlas
+  `tyche-core`.
