@@ -754,6 +754,54 @@ fn eval_zncc_multiview(cx: u32, cy: u32, z: f32, normal: vec3<f32>) -> vec2<f32>
     return vec2<f32>(sum / f32(keep), 1.0);
 }
 
+fn ref_patch_has_texture(cx: i32, cy: i32) -> bool {
+    let w = i32(params.dims_cfg.x);
+    let h = i32(params.dims_cfg.y);
+    let rad = i32(params.dims_cfg.w);
+    if (cx - rad < 0 || cx + rad >= w || cy - rad < 0 || cy + rad >= h) {
+        return false;
+    }
+    let inv_gamma = params.bilateral_cfg.x;
+    let use_bilat = inv_gamma > 0.0;
+    let center_i = read_u8_ref(u32(cy) * params.dims_cfg.x + u32(cx));
+    var sum_w = 0.0;
+    var sum_r = 0.0;
+    var sum_rr = 0.0;
+    var vr0 = 0.0;
+    var count = 0u;
+    for (var dy = -rad; dy <= rad; dy = dy + 1) {
+        let row_off = u32(cy + dy) * params.dims_cfg.x;
+        for (var dx = -rad; dx <= rad; dx = dx + 1) {
+            let pidx = row_off + u32(cx + dx);
+            let r_packed = rays[pidx];
+            if (r_packed.z <= 0.0) {
+                return false;
+            }
+            let vr_raw = read_u8_ref(pidx);
+            if (count == 0u) {
+                vr0 = vr_raw;
+            }
+            let vr = vr_raw - vr0;
+            var wt = 1.0;
+            if (use_bilat) {
+                wt = exp(-abs(vr_raw - center_i) * inv_gamma);
+            }
+            sum_w = sum_w + wt;
+            sum_r = sum_r + wt * vr;
+            sum_rr = sum_rr + wt * vr * vr;
+            count = count + 1u;
+        }
+    }
+    if (count < 4u || sum_w <= 1e-6) {
+        return false;
+    }
+    let inv_w = 1.0 / sum_w;
+    let mean_r = sum_r * inv_w;
+    let var_r = max(sum_rr * inv_w - mean_r * mean_r, 0.0);
+    let min_std = params.bilateral_cfg.y;
+    return var_r > min_std * min_std;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn pm_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = params.dims_cfg.x;
@@ -764,7 +812,8 @@ fn pm_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.y * w + gid.x;
     var best = GpuPlaneState(vec4<f32>(0.0, -2.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, -1.0, 0.0));
     let r_packed = rays[idx];
-    if (r_packed.w < 0.5) {
+    if (r_packed.w < 0.5 || !ref_patch_has_texture(i32(gid.x), i32(gid.y))) {
+        best.depth_score.z = -1.0;
         state_out[idx] = best;
         return;
     }
@@ -810,7 +859,7 @@ fn pm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     var cur = state_in[idx];
     let r_packed = rays[idx];
     let parity = params.phase_seed.x;
-    if (r_packed.w < 0.5 || ((gid.x + gid.y) & 1u) != parity) {
+    if (r_packed.w < 0.5 || cur.depth_score.z < -0.5 || ((gid.x + gid.y) & 1u) != parity) {
         state_out[idx] = cur;
         return;
     }
@@ -1245,6 +1294,8 @@ fn ensure_state_slab(
 
 #[derive(Default)]
 struct GpuMvsHostScratch {
+    cached_rays_key: Option<([u8; 64], usize, usize)>,
+    cached_rays_f64: Vec<Option<[f64; 2]>>,
     rays: Vec<[f32; 4]>,
     ref_packed: Vec<u32>,
     src_packed: Vec<u32>,
@@ -1679,6 +1730,8 @@ impl GpuMvsContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let GpuMvsHostScratch {
+            cached_rays_key,
+            cached_rays_f64,
             rays,
             ref_packed,
             src_packed,
@@ -1692,31 +1745,48 @@ impl GpuMvsContext {
             pm_slabs,
             ..
         } = &mut *scratch;
+        let gpu_cam_params = cam.to_gpu_params();
+        let mut cam_key_bytes = [0u8; 64];
+        cam_key_bytes.copy_from_slice(eunomia::layout::bytes_of(&gpu_cam_params));
+        let desired_ray_key = (cam_key_bytes, w, h);
+        if *cached_rays_key != Some(desired_ray_key) {
+            cached_rays_f64.clear();
+            cached_rays_f64.resize(n_pix, None);
+            moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
+                cached_rays_f64,
+                w,
+                |y, row_out| {
+                    let yf = y as f64;
+                    for (x, slot) in row_out.iter_mut().enumerate() {
+                        if let Some(r) = cam.unproject(Point2::new(x as f64, yf))
+                            && r.x.is_finite()
+                            && r.y.is_finite()
+                            && r.z.is_finite()
+                            && r.z > 1e-6
+                        {
+                            let inv_z = 1.0 / r.z;
+                            *slot = Some([r.x * inv_z, r.y * inv_z]);
+                        }
+                    }
+                },
+            );
+            *cached_rays_key = Some(desired_ray_key);
+        }
         rays.clear();
         rays.resize(n_pix, [0.0_f32; 4]);
         for y in 0..h {
             let yf = y as f64;
             let row = y * w;
+            let y_in = y >= rad && y + rad < h;
             for x in 0..w {
-                let xf = x as f64;
-                if let Some(r) = cam.unproject(Point2::new(xf, yf))
-                    && r.x.is_finite()
-                    && r.y.is_finite()
-                    && r.z.is_finite()
-                    && r.z > 1e-6
-                {
-                    let inv_z = 1.0 / r.z;
-                    let active = if x >= rad
-                        && x + rad < w
-                        && y >= rad
-                        && y + rad < h
-                        && mask.contains(xf, yf, wf, hf)
-                    {
-                        1.0_f32
-                    } else {
-                        0.0_f32
-                    };
-                    rays[row + x] = [(r.x * inv_z) as f32, (r.y * inv_z) as f32, 1.0_f32, active];
+                if let Some([rx, ry]) = cached_rays_f64[row + x] {
+                    let active =
+                        if y_in && x >= rad && x + rad < w && mask.contains(x as f64, yf, wf, hf) {
+                            1.0_f32
+                        } else {
+                            0.0_f32
+                        };
+                    rays[row + x] = [rx as f32, ry as f32, 1.0_f32, active];
                 }
             }
         }
@@ -1754,31 +1824,49 @@ impl GpuMvsContext {
                         .map_err(|_| TheiaError::Numerical("GPU source back-UV buffer overflow"))?;
                     let sw = sv.image.width() as usize;
                     let sh = sv.image.height() as usize;
+                    let sn = sw.saturating_mul(sh);
+                    let start = src_back_uvs.len();
+                    src_back_uvs.resize(start + sn, [-1e9_f32, -1e9_f32]);
                     let rel_r_t = rel_r.transpose();
-                    for sy in 0..sh {
-                        let yf = sy as f64;
-                        let row = sy * sw;
-                        for sx in 0..sw {
-                            let d_src = d_slice[row + sx];
-                            let mut uv_out = [-1e9_f32, -1e9_f32];
-                            if d_src.is_finite()
-                                && d_src > 0.0
-                                && let Some(ray_s) = cam.unproject(Point2::new(sx as f64, yf))
-                                && ray_s.z.is_finite()
-                                && ray_s.z > 1e-6
-                            {
-                                let p_s = ray_s * (f64::from(d_src) / ray_s.z);
-                                let p_back = rel_r_t * (p_s - rel_t);
-                                if let Some(uv_b) = cam.project(p_back)
-                                    && uv_b.x.is_finite()
-                                    && uv_b.y.is_finite()
-                                {
-                                    uv_out = [uv_b.x as f32, uv_b.y as f32];
+                    let same_dims = sw == w && sh == h;
+                    let cached_ref: &[Option<[f64; 2]>] = cached_rays_f64;
+                    moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
+                        &mut src_back_uvs[start..start + sn],
+                        sw.max(1),
+                        |sy, out_row| {
+                            let yf = sy as f64;
+                            let row = sy * sw;
+                            for (sx, slot) in out_row.iter_mut().enumerate().take(sw) {
+                                let d_src = d_slice[row + sx];
+                                if !d_src.is_finite() || d_src <= 0.0 {
+                                    continue;
+                                }
+                                let ray_xy = if same_dims {
+                                    cached_ref[row + sx]
+                                } else {
+                                    cam.unproject(Point2::new(sx as f64, yf))
+                                        .filter(|r| {
+                                            r.x.is_finite()
+                                                && r.y.is_finite()
+                                                && r.z.is_finite()
+                                                && r.z > 1e-6
+                                        })
+                                        .map(|r| [r.x / r.z, r.y / r.z])
+                                };
+                                if let Some([rx, ry]) = ray_xy {
+                                    let d = f64::from(d_src);
+                                    let p_s = leto::Vector3::new(rx * d, ry * d, d);
+                                    let p_back = rel_r_t * (p_s - rel_t);
+                                    if let Some(uv_b) = cam.project(p_back)
+                                        && uv_b.x.is_finite()
+                                        && uv_b.y.is_finite()
+                                    {
+                                        *slot = [uv_b.x as f32, uv_b.y as f32];
+                                    }
                                 }
                             }
-                            src_back_uvs.push(uv_out);
-                        }
-                    }
+                        },
+                    );
                     off
                 } else {
                     u32::MAX
@@ -1874,7 +1962,7 @@ impl GpuMvsContext {
             1e-3_f32
         };
         let base_uniform = PatchMatchUniforms {
-            cam: cam.to_gpu_params(),
+            cam: gpu_cam_params,
             dims_cfg: [
                 ref_img.width(),
                 ref_img.height(),

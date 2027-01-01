@@ -18,6 +18,7 @@ consus-raster.workspace = true
 aequitas.workspace = true
 gaia.workspace = true
 leto.workspace = true
+moirai.workspace = true
 
 [lints]
 workspace = true

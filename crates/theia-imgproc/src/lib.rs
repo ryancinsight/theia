@@ -10,6 +10,7 @@
 pub mod capture;
 pub mod color;
 pub mod contours;
+pub mod enhance;
 pub mod filter;
 pub mod resize;
 pub mod warp;
@@ -26,8 +27,16 @@ pub use contours::{
     RegionProps, adaptive_threshold_mean, connected_components, convex_hull, douglas_peucker,
     hough_lines, hu_moments, otsu_threshold, threshold_binary,
 };
+pub use enhance::{
+    AutoEnhanceReport, BatOptimizer, ContrastFitnessConfig, ContrastOptimizer, EnhanceWorkspace,
+    GreyWolfOptimizer, OptimizationResult, RetinexConfig, ShadowEnhanceParams, agcwd_gray,
+    agcwd_lut, agcwd_rgb, apply_shadow_enhance_gray, apply_shadow_enhance_rgb,
+    auto_enhance_contrast_with, auto_enhance_rgb_with, contrast_fitness, retinex_msr_gray,
+    retinex_msr_gray_with_workspace, retinex_msrcp_rgb,
+};
 pub use filter::{
-    GradientKernel3x3, Prewitt3x3, Scharr3x3, Sobel3x3, bilateral_filter, box_filter, canny, clahe,
+    ClaheWorkspace, GradientKernel3x3, Prewitt3x3, Scharr3x3, Sobel3x3, bilateral_filter,
+    box_filter, canny, clahe, clahe_masked_with_workspace, clahe_rgb_lab, clahe_with_workspace,
     gaussian_blur, gaussian_blur_f32, gaussian_kernel_1d, gradient_3x3, median_filter, scharr_3x3,
     sobel_3x3,
 };

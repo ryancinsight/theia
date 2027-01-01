@@ -1,7 +1,7 @@
 //! Border-monomorphized 2-D spatial filters: Gaussian, Box, Sobel, Scharr, Canny, Bilateral, Median, CLAHE.
 
 use std::collections::VecDeque;
-use theia_core::{BorderMode, GrayF32, GrayImage, Reflect101};
+use theia_core::{BorderMode, GrayF32, GrayImage, Reflect101, RgbImage};
 
 #[inline]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -208,7 +208,85 @@ pub fn gaussian_blur<B: BorderMode>(src: &GrayImage, sigma: f32, ksize: usize) -
     out
 }
 
-/// Box (mean) filter monomorphized over border policy `B` using separable 2-pass accumulation.
+fn box_horiz_pass<B: BorderMode>(
+    src_raw: &[u8],
+    tmp: &mut [f32],
+    w: usize,
+    h: usize,
+    k: usize,
+    half: isize,
+) {
+    let half_u = k / 2;
+    let x_inner_start = half_u.min(w);
+    let x_inner_end = w.saturating_sub(half_u);
+    for y in 0..h {
+        let row = y * w;
+        let src_row = &src_raw[row..row + w];
+        let tmp_row = &mut tmp[row..row + w];
+        for (x, slot) in tmp_row.iter_mut().enumerate().take(x_inner_start) {
+            let mut acc = 0.0_f32;
+            let xi = isize::try_from(x).unwrap_or(0);
+            for dx in -half..=half {
+                if let Some(ix) = B::map_index(xi + dx, w) {
+                    acc += f32::from(src_row[ix]);
+                }
+            }
+            *slot = acc;
+        }
+        if x_inner_start < x_inner_end {
+            let mut acc = 0u32;
+            for &v in &src_row[x_inner_start - half_u..x_inner_start - half_u + k] {
+                acc += u32::from(v);
+            }
+            tmp_row[x_inner_start] = acc as f32;
+            for x in (x_inner_start + 1)..x_inner_end {
+                acc = acc + u32::from(src_row[x + half_u]) - u32::from(src_row[x - 1 - half_u]);
+                tmp_row[x] = acc as f32;
+            }
+        }
+        for (x, slot) in tmp_row
+            .iter_mut()
+            .enumerate()
+            .skip(x_inner_end.max(x_inner_start))
+        {
+            let mut acc = 0.0_f32;
+            let xi = isize::try_from(x).unwrap_or(0);
+            for dx in -half..=half {
+                if let Some(ix) = B::map_index(xi + dx, w) {
+                    acc += f32::from(src_row[ix]);
+                }
+            }
+            *slot = acc;
+        }
+    }
+}
+
+fn box_vert_border_row<B: BorderMode>(
+    tmp: &[f32],
+    row_acc: &mut [f32],
+    out_row: &mut [u8],
+    dims: (usize, usize),
+    y: usize,
+    half: isize,
+    inv: f32,
+) {
+    let (w, h) = dims;
+    row_acc.fill(0.0);
+    let yi = isize::try_from(y).unwrap_or(0);
+    for dy in -half..=half {
+        if let Some(ry) = B::map_index(yi + dy, h) {
+            for (acc, &v) in row_acc.iter_mut().zip(&tmp[ry * w..(ry + 1) * w]) {
+                *acc += v;
+            }
+        }
+    }
+    for (dst, &acc) in out_row.iter_mut().zip(row_acc.iter()) {
+        *dst = to_u8(acc * inv);
+    }
+}
+
+/// Box (mean) filter monomorphized over border policy `B` using separable `O(W * H)`
+/// sliding-window running sums (independent of kernel size `ksize`).
 #[must_use]
 pub fn box_filter<B: BorderMode>(src: &GrayImage, ksize: usize) -> GrayImage {
     let w = src.width() as usize;
@@ -225,82 +303,71 @@ pub fn box_filter<B: BorderMode>(src: &GrayImage, ksize: usize) -> GrayImage {
         ksize.max(1)
     };
     let half_u = k / 2;
-    #[allow(clippy::cast_possible_wrap)]
-    let half = half_u as isize;
-    #[allow(clippy::cast_precision_loss)]
+    let Ok(half) = isize::try_from(half_u) else {
+        return src.clone();
+    };
     let inv = 1.0 / ((k as f32) * (k as f32));
     let mut tmp = Vec::new();
     if tmp.try_reserve_exact(len).is_err() {
         return src.clone();
     }
     tmp.resize(len, 0.0_f32);
-    let src_raw = src.as_raw();
-    let x_inner_start = half_u.min(w);
-    let x_inner_end = w.saturating_sub(half_u);
-    for y in 0..h {
-        let row = y * w;
-        let src_row = &src_raw[row..row + w];
-        let tmp_row = &mut tmp[row..row + w];
-        for (x, slot) in tmp_row.iter_mut().enumerate().take(x_inner_start) {
-            let mut acc = 0.0_f32;
-            for dx in -half..=half {
-                #[allow(clippy::cast_possible_wrap)]
-                if let Some(ix) = B::map_index(x as isize + dx, w) {
-                    acc += f32::from(src_row[ix]);
-                }
-            }
-            *slot = acc;
-        }
-        if x_inner_start < x_inner_end {
-            for (x, slot) in tmp_row
-                .iter_mut()
-                .enumerate()
-                .take(x_inner_end)
-                .skip(x_inner_start)
-            {
-                let mut acc = 0.0_f32;
-                let start = x - half_u;
-                for &v in &src_row[start..start + k] {
-                    acc += f32::from(v);
-                }
-                *slot = acc;
-            }
-        }
-        for (x, slot) in tmp_row
-            .iter_mut()
-            .enumerate()
-            .skip(x_inner_end.max(x_inner_start))
-        {
-            let mut acc = 0.0_f32;
-            for dx in -half..=half {
-                #[allow(clippy::cast_possible_wrap)]
-                if let Some(ix) = B::map_index(x as isize + dx, w) {
-                    acc += f32::from(src_row[ix]);
-                }
-            }
-            *slot = acc;
-        }
-    }
+    box_horiz_pass::<B>(src.as_raw(), &mut tmp, w, h, k, half);
     let Ok(mut out) = GrayImage::try_new(src.width(), src.height()) else {
         return src.clone();
     };
     let mut row_acc = vec![0.0_f32; w];
     let out_raw = out.as_raw_mut();
-    for y in 0..h {
+    let y_inner_start = half_u.min(h);
+    let y_inner_end = h.saturating_sub(half_u);
+    for y in 0..y_inner_start {
+        box_vert_border_row::<B>(
+            &tmp,
+            &mut row_acc,
+            &mut out_raw[y * w..(y + 1) * w],
+            (w, h),
+            y,
+            half,
+            inv,
+        );
+    }
+    if y_inner_start < y_inner_end {
         row_acc.fill(0.0);
-        for dy in -half..=half {
-            #[allow(clippy::cast_possible_wrap)]
-            if let Some(ry) = B::map_index(y as isize + dy, h) {
-                let tmp_row = &tmp[ry * w..(ry + 1) * w];
-                for (acc, &v) in row_acc.iter_mut().zip(tmp_row) {
-                    *acc += v;
-                }
+        for ry in (y_inner_start - half_u)..(y_inner_start - half_u + k) {
+            for (acc, &v) in row_acc.iter_mut().zip(&tmp[ry * w..(ry + 1) * w]) {
+                *acc += v;
             }
         }
-        let out_row = &mut out_raw[y * w..(y + 1) * w];
-        for (dst, &acc) in out_row.iter_mut().zip(&row_acc) {
+        for (dst, &acc) in out_raw[y_inner_start * w..(y_inner_start + 1) * w]
+            .iter_mut()
+            .zip(&row_acc)
+        {
             *dst = to_u8(acc * inv);
         }
+        for y in (y_inner_start + 1)..y_inner_end {
+            let add_row = &tmp[(y + half_u) * w..(y + half_u + 1) * w];
+            let sub_row = &tmp[(y - 1 - half_u) * w..(y - half_u) * w];
+            let out_row = &mut out_raw[y * w..(y + 1) * w];
+            for ((acc, (&a, &s)), dst) in row_acc
+                .iter_mut()
+                .zip(add_row.iter().zip(sub_row.iter()))
+                .zip(out_row.iter_mut())
+            {
+                *acc += a - s;
+                *dst = to_u8(*acc * inv);
+            }
+        }
+    }
+    for y in y_inner_end.max(y_inner_start)..h {
+        box_vert_border_row::<B>(
+            &tmp,
+            &mut row_acc,
+            &mut out_raw[y * w..(y + 1) * w],
+            (w, h),
+            y,
+            half,
+            inv,
+        );
     }
     out
 }
@@ -734,23 +801,84 @@ pub fn median_filter<B: BorderMode>(src: &GrayImage, radius: isize) -> GrayImage
     out
 }
 
-/// Contrast Limited Adaptive Histogram Equalization (CLAHE) on an 8-bit grayscale image.
-#[must_use]
-pub fn clahe(src: &GrayImage, grid_x: u32, grid_y: u32, clip_limit: f32) -> GrayImage {
-    let w = src.width();
-    let h = src.height();
-    if w == 0 || h == 0 {
-        return src.clone();
+/// Reusable scratch workspace for zero-churn repeated CLAHE calls across multi-view bursts.
+#[derive(Clone, Debug, Default)]
+pub struct ClaheWorkspace {
+    luts: Vec<[u8; 256]>,
+    valid: Vec<bool>,
+    x_lut: Vec<(usize, usize, f32)>,
+}
+
+impl ClaheWorkspace {
+    /// Construct an empty reusable CLAHE workspace.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
     }
+}
+
+fn build_tile_lut(hist: &mut [u32; 256], total: u32, clip_limit: f32, lut: &mut [u8; 256]) {
+    if total == 0 {
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        return;
+    }
+    let limit = ((clip_limit * total as f32 / 256.0).max(1.0)) as u32;
+    // Iterative clip + uniform Bresenham remainder redistribution (Zuiderveld 1994),
+    // preventing dark-bin upward bias from dumping `excess % 256` into bins `0..rem`.
+    for _ in 0..8 {
+        let mut excess = 0u32;
+        for bin in hist.iter_mut() {
+            if *bin > limit {
+                excess += *bin - limit;
+                *bin = limit;
+            }
+        }
+        if excess == 0 {
+            break;
+        }
+        let redist = excess / 256;
+        let rem = (excess % 256) as usize;
+        for (i, bin) in hist.iter_mut().enumerate() {
+            let extra = u32::from(((i + 1) * rem) / 256 > (i * rem) / 256);
+            *bin += redist + extra;
+        }
+    }
+    let mut cdf = 0u32;
+    let scale = 255.0 / total as f32;
+    for (i, &bin) in hist.iter().enumerate() {
+        cdf += bin;
+        lut[i] = to_u8(cdf as f32 * scale);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ClaheSpec {
+    pub grid_x: u32,
+    pub grid_y: u32,
+    pub clip_limit: f32,
+    pub bg_floor: u8,
+}
+
+pub(crate) fn clahe_core(
+    src_raw: &[u8],
+    dims: (u32, u32),
+    spec: ClaheSpec,
+    ws: &mut ClaheWorkspace,
+    out_raw: &mut [u8],
+) {
+    let (w, h) = dims;
     let wu = w as usize;
-    let hu = h as usize;
-    let gx = grid_x.clamp(1, w);
-    let gy = grid_y.clamp(1, h);
+    let gx = spec.grid_x.clamp(1, w);
+    let gy = spec.grid_y.clamp(1, h);
     let gxu = gx as usize;
+    let gyu = gy as usize;
     let tile_w = (w as f32) / (gx as f32);
     let tile_h = (h as f32) / (gy as f32);
-    let src_raw = src.as_raw();
-    let mut luts = vec![[0u8; 256]; gxu * (gy as usize)];
+    let n_tiles = gxu * gyu;
+    ws.luts.resize(n_tiles, [0u8; 256]);
+    ws.valid.resize(n_tiles, false);
     for ty in 0..gy {
         let y0 = (u64::from(ty) * u64::from(h) / u64::from(gy)) as usize;
         let y1 = (u64::from(ty + 1) * u64::from(h) / u64::from(gy)) as usize;
@@ -761,76 +889,221 @@ pub fn clahe(src: &GrayImage, grid_x: u32, grid_y: u32, clip_limit: f32) -> Gray
             let mut total = 0u32;
             for y in y0..y1 {
                 for &v in &src_raw[y * wu + x0..y * wu + x1] {
-                    hist[usize::from(v)] += 1;
-                    total += 1;
-                }
-            }
-            if total == 0 {
-                continue;
-            }
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let limit = ((clip_limit * total as f32 / 256.0).max(1.0)) as u32;
-            // Iterative clip + redistribution so no bin exceeds `limit` until residual is unclippable
-            for _ in 0..8 {
-                let mut excess = 0u32;
-                for bin in &mut hist {
-                    if *bin > limit {
-                        excess += *bin - limit;
-                        *bin = limit;
+                    if v >= spec.bg_floor {
+                        hist[usize::from(v)] += 1;
+                        total += 1;
                     }
                 }
-                if excess == 0 {
-                    break;
-                }
-                let redist = excess / 256;
-                let rem = (excess % 256) as usize;
-                for (i, bin) in hist.iter_mut().enumerate() {
-                    *bin += redist + u32::from(i < rem);
-                }
             }
-            let mut cdf = 0u32;
-            let lut = &mut luts[ty as usize * gxu + tx as usize];
-            for (i, &bin) in hist.iter().enumerate() {
-                cdf += bin;
-                lut[i] = to_u8(cdf as f32 * 255.0 / total as f32);
-            }
+            let tid = ty as usize * gxu + tx as usize;
+            ws.valid[tid] = total > 0;
+            build_tile_lut(&mut hist, total, spec.clip_limit, &mut ws.luts[tid]);
         }
     }
-    let x_lut: Vec<(usize, usize, f32)> = (0..wu)
-        .map(|x| {
-            let fx = (x as f32 + 0.5) / tile_w - 0.5;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let tx0 = fx.floor().clamp(0.0, (gx - 1) as f32) as usize;
-            let tx1 = (tx0 + 1).min(gxu - 1);
-            let wx = (fx - tx0 as f32).clamp(0.0, 1.0);
-            (tx0, tx1, wx)
-        })
-        .collect();
-    let Ok(mut out) = GrayImage::try_new(w, h) else {
-        return src.clone();
-    };
-    let out_raw = out.as_raw_mut();
-    for y in 0..hu {
+    ws.x_lut.clear();
+    ws.x_lut.reserve(wu);
+    for x in 0..wu {
+        let fx = (x as f32 + 0.5) / tile_w - 0.5;
+        let tx0 = fx.floor().clamp(0.0, (gx - 1) as f32) as usize;
+        let tx1 = (tx0 + 1).min(gxu - 1);
+        let wx = (fx - tx0 as f32).clamp(0.0, 1.0);
+        ws.x_lut.push((tx0, tx1, wx));
+    }
+    let luts = &ws.luts[..n_tiles];
+    let valid = &ws.valid[..n_tiles];
+    let x_lut = &ws.x_lut[..wu];
+    let bg_floor = spec.bg_floor;
+    let ramp = if bg_floor > 0 { 8.0_f32 } else { 0.0_f32 };
+    moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(out_raw, wu, |y, orow| {
         let fy = (y as f32 + 0.5) / tile_h - 0.5;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let ty0 = fy.floor().clamp(0.0, (gy - 1) as f32) as usize;
-        let ty1 = (ty0 + 1).min(gy as usize - 1);
+        let ty1 = (ty0 + 1).min(gyu - 1);
         let wy = (fy - ty0 as f32).clamp(0.0, 1.0);
         let row_y0 = ty0 * gxu;
         let row_y1 = ty1 * gxu;
         let srow = &src_raw[y * wu..(y + 1) * wu];
-        let orow = &mut out_raw[y * wu..(y + 1) * wu];
         for (x, &(tx0, tx1, wx)) in x_lut.iter().enumerate() {
-            let v = usize::from(srow[x]);
-            let a = f32::from(luts[row_y0 + tx0][v]);
-            let b = f32::from(luts[row_y0 + tx1][v]);
-            let c = f32::from(luts[row_y1 + tx0][v]);
-            let d = f32::from(luts[row_y1 + tx1][v]);
-            let top = a * (1.0 - wx) + b * wx;
-            let bot = c * (1.0 - wx) + d * wx;
-            orow[x] = to_u8(top * (1.0 - wy) + bot * wy);
+            let v_u8 = srow[x];
+            if bg_floor > 0 && v_u8 < bg_floor {
+                orow[x] = v_u8;
+                continue;
+            }
+            let v = usize::from(v_u8);
+            let i00 = row_y0 + tx0;
+            let i10 = row_y0 + tx1;
+            let i01 = row_y1 + tx0;
+            let i11 = row_y1 + tx1;
+            let eq = if bg_floor == 0 || (valid[i00] && valid[i10] && valid[i01] && valid[i11]) {
+                let a = f32::from(luts[i00][v]);
+                let b = f32::from(luts[i10][v]);
+                let c = f32::from(luts[i01][v]);
+                let d = f32::from(luts[i11][v]);
+                (a * (1.0 - wx) + b * wx) * (1.0 - wy) + (c * (1.0 - wx) + d * wx) * wy
+            } else {
+                // Normalized-convolution interpolation over valid foreground tiles prevents
+                // empty dark-background tiles from pulling silhouette edges toward identity.
+                let w00 = (1.0 - wx) * (1.0 - wy);
+                let w10 = wx * (1.0 - wy);
+                let w01 = (1.0 - wx) * wy;
+                let w11 = wx * wy;
+                let mut acc = 0.0_f32;
+                let mut wsum = 0.0_f32;
+                for (idx, wt) in [(i00, w00), (i10, w10), (i01, w01), (i11, w11)] {
+                    if valid[idx] {
+                        acc += f32::from(luts[idx][v]) * wt;
+                        wsum += wt;
+                    }
+                }
+                if wsum > 1e-6 {
+                    acc / wsum
+                } else {
+                    f32::from(v_u8)
+                }
+            };
+            if ramp > 0.0 {
+                let blend = ((f32::from(v_u8 - bg_floor)) / ramp).clamp(0.0, 1.0);
+                orow[x] = to_u8(f32::from(v_u8) * (1.0 - blend) + eq * blend);
+            } else {
+                orow[x] = to_u8(eq);
+            }
         }
+    });
+}
+
+/// Contrast Limited Adaptive Histogram Equalization (CLAHE) on an 8-bit grayscale image.
+///
+/// Uses Zuiderveld (1994) uniform remainder redistribution and `moirai::Adaptive` row interpolation.
+#[must_use]
+pub fn clahe(src: &GrayImage, grid_x: u32, grid_y: u32, clip_limit: f32) -> GrayImage {
+    let mut ws = ClaheWorkspace::new();
+    clahe_with_workspace(src, grid_x, grid_y, clip_limit, &mut ws)
+}
+
+/// Workspace-reusing variant of [`clahe`] for zero-churn multi-view pipelines.
+#[must_use]
+pub fn clahe_with_workspace(
+    src: &GrayImage,
+    grid_x: u32,
+    grid_y: u32,
+    clip_limit: f32,
+    ws: &mut ClaheWorkspace,
+) -> GrayImage {
+    clahe_masked_with_workspace(src, grid_x, grid_y, clip_limit, 0, ws)
+}
+
+/// Foreground-gated CLAHE ignoring dark background pixels `< bg_floor` during histogram
+/// construction and preserving clean dark backgrounds via a smooth transition ramp.
+///
+/// Eliminates background noise amplification on dark-backdrop turntable scenes while recovering
+/// full micro-contrast in dark object shadows.
+#[must_use]
+pub fn clahe_masked_with_workspace(
+    src: &GrayImage,
+    grid_x: u32,
+    grid_y: u32,
+    clip_limit: f32,
+    bg_floor: u8,
+    ws: &mut ClaheWorkspace,
+) -> GrayImage {
+    let w = src.width();
+    let h = src.height();
+    if w == 0 || h == 0 {
+        return src.clone();
     }
+    let Ok(mut out) = GrayImage::try_new(w, h) else {
+        return src.clone();
+    };
+    clahe_core(
+        src.as_raw(),
+        (w, h),
+        ClaheSpec {
+            grid_x,
+            grid_y,
+            clip_limit,
+            bg_floor,
+        },
+        ws,
+        out.as_raw_mut(),
+    );
+    out
+}
+
+/// Chromaticity-preserving CIE `L*a*b*` CLAHE on an 8-bit RGB image.
+///
+/// Applies CLAHE exclusively to the perceptual lightness channel `L*` (leaving `a*` and `b*`
+/// intact) so shadowed RGB surfaces recover local detail without hue or saturation distortion.
+#[must_use]
+pub fn clahe_rgb_lab(
+    src: &RgbImage,
+    grid_x: u32,
+    grid_y: u32,
+    clip_limit: f32,
+    bg_floor: u8,
+) -> RgbImage {
+    let w = src.width();
+    let h = src.height();
+    let n = (w as usize).saturating_mul(h as usize);
+    if n == 0 {
+        return src.clone();
+    }
+    let raw = src.as_raw();
+    let wu = w as usize;
+    let mut lab_buf = vec![[0.0_f32; 3]; n];
+    moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
+        &mut lab_buf,
+        wu,
+        |y, row| {
+            let row_px = y * wu;
+            for (x, slot) in row.iter_mut().enumerate() {
+                let off = (row_px + x) * 3;
+                let lab = crate::color::rgb_to_lab(
+                    f64::from(raw[off]) / 255.0,
+                    f64::from(raw[off + 1]) / 255.0,
+                    f64::from(raw[off + 2]) / 255.0,
+                );
+                *slot = [lab[0] as f32, lab[1] as f32, lab[2] as f32];
+            }
+        },
+    );
+    let l_u8: Vec<u8> = lab_buf.iter().map(|p| to_u8(p[0] * 2.55)).collect();
+    let mut l_eq = vec![0u8; n];
+    let mut ws = ClaheWorkspace::new();
+    clahe_core(
+        &l_u8,
+        (w, h),
+        ClaheSpec {
+            grid_x,
+            grid_y,
+            clip_limit,
+            bg_floor,
+        },
+        &mut ws,
+        &mut l_eq,
+    );
+    let Ok(mut out) = RgbImage::try_new(w, h) else {
+        return src.clone();
+    };
+    let out_raw = out.as_raw_mut();
+    moirai::for_each_chunk_mut_enumerated_with::<moirai::Adaptive, _, _>(
+        out_raw,
+        wu * 3,
+        |y, out_row| {
+            let row_px = y * wu;
+            for x in 0..wu {
+                let idx = row_px + x;
+                let l_new = f64::from(l_eq[idx]) / 2.55;
+                let [r, g, b] = crate::color::lab_to_rgb(
+                    l_new,
+                    f64::from(lab_buf[idx][1]),
+                    f64::from(lab_buf[idx][2]),
+                );
+                let off = x * 3;
+                out_row[off] = to_u8((r * 255.0) as f32);
+                out_row[off + 1] = to_u8((g * 255.0) as f32);
+                out_row[off + 2] = to_u8((b * 255.0) as f32);
+            }
+        },
+    );
     out
 }
 
@@ -888,5 +1161,85 @@ mod tests {
                 "lo={lo} flooded (31,31)"
             );
         }
+    }
+
+    #[test]
+    fn box_filter_sliding_sum_matches_brute_force_and_clahe_lab_preserves_hue() {
+        let (w, h) = (24u32, 20u32);
+        let raw: Vec<u8> = (0..(w * h))
+            .map(|i| ((i.wrapping_mul(37) ^ (i / w).wrapping_mul(13)) & 0xFF) as u8)
+            .collect();
+        let img = GrayImage::from_raw(w, h, raw).unwrap();
+        for k in [3usize, 5, 9] {
+            let out = box_filter::<Reflect101>(&img, k);
+            let half = isize::try_from(k / 2).unwrap();
+            let inv = 1.0 / (k * k) as f32;
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let mut sum = 0.0_f32;
+                    let xi = isize::try_from(x).unwrap();
+                    let yi = isize::try_from(y).unwrap();
+                    for dy in -half..=half {
+                        for dx in -half..=half {
+                            sum += f32::from(img.sample_border::<Reflect101>(xi + dx, yi + dy, 0));
+                        }
+                    }
+                    let expected = to_u8(sum * inv);
+                    let got = out.pixel(x as u32, y as u32).unwrap()[0];
+                    assert!(
+                        got.abs_diff(expected) <= 1,
+                        "k={k} at ({x},{y}): got={got} expected={expected}"
+                    );
+                }
+            }
+        }
+        // Small images (1x1, 2x2) and workspace reuse must never panic.
+        let one = GrayImage::from_pixel(1, 1, &[77]).unwrap();
+        assert_eq!(box_filter::<Reflect101>(&one, 5).as_raw(), &[77]);
+        let mut ws = ClaheWorkspace::new();
+        let c1 = clahe_with_workspace(&img, 4, 4, 2.5, &mut ws);
+        let c2 = clahe_with_workspace(&img, 4, 4, 2.5, &mut ws);
+        assert_eq!(c1.as_raw(), c2.as_raw());
+
+        // Masked CLAHE preserves dark background pixels below bg_floor while expanding foreground contrast.
+        let mut bg_fg = vec![0u8; 64 * 64];
+        for y in 16..48 {
+            for x in 16..48 {
+                bg_fg[y * 64 + x] = 24 + ((x + y) % 16) as u8;
+            }
+        }
+        let bf_img = GrayImage::from_raw(64, 64, bg_fg).unwrap();
+        let masked = clahe_masked_with_workspace(&bf_img, 4, 4, 4.0, 12, &mut ws);
+        assert_eq!(masked.pixel(0, 0).unwrap()[0], 0);
+        // Under CLAHE slope cap clip_limit=4.0, foreground range [24..39] expands ~3-4x while
+        // keeping dark background clean 0.
+        let fg_orig_span =
+            f32::from(bf_img.pixel(32, 47).unwrap()[0] - bf_img.pixel(32, 32).unwrap()[0]);
+        let fg_enh_span =
+            f32::from(masked.pixel(32, 47).unwrap()[0] - masked.pixel(32, 32).unwrap()[0]);
+        assert!(
+            fg_enh_span > fg_orig_span * 2.5,
+            "expected >2.5x foreground span expansion: orig={fg_orig_span} enh={fg_enh_span}"
+        );
+
+        // Lab CLAHE preserves dominant red channel hue while lifting shadowed luminance.
+        let mut rgb_raw = vec![0u8; 32 * 32 * 3];
+        for y in 0..32 {
+            for x in 0..32 {
+                let off = (y * 32 + x) * 3;
+                let s = if x < 16 {
+                    40 + (y % 8) as u8
+                } else {
+                    180 + (y % 16) as u8
+                };
+                rgb_raw[off] = s;
+                rgb_raw[off + 1] = s / 4;
+                rgb_raw[off + 2] = s / 4;
+            }
+        }
+        let rgb = RgbImage::from_raw(32, 32, rgb_raw).unwrap();
+        let eq_rgb = clahe_rgb_lab(&rgb, 4, 4, 2.5, 0);
+        let p_sh = eq_rgb.pixel(8, 16).unwrap();
+        assert!(p_sh[0] > p_sh[1] && p_sh[0] > p_sh[2], "hue lost: {p_sh:?}");
     }
 }
