@@ -286,27 +286,12 @@ pub fn bake_texture_atlas_with<C: CameraModel<f64> + Sync, B: TextureBlendKernel
                     let mut best_low = [0.0_f64; 3];
 
                     for (vi, view) in views.iter().enumerate() {
-                        let pc = view.pose.transform_point(pw);
-                        if !pc.z.is_finite() || pc.z <= 1e-3 {
-                            continue;
-                        }
-                        let cos_w = if let Some(n) = nw {
-                            let to_cam = view.pose.center() - pw;
-                            let dist = to_cam.norm();
-                            if dist <= 1e-6 {
-                                continue;
-                            }
-                            let cos_t = n.dot(to_cam * (1.0 / dist));
-                            if cos_t < cfg.min_normal_cos {
-                                continue;
-                            }
-                            cos_t * cos_t
-                        } else {
-                            1.0
-                        };
-                        let Some(uv) = view.cam.project(pc) else {
+                        let Some((uv, cosine)) =
+                            view.visible_projection(pw, nw, cfg.min_normal_cos, cfg.depth_tol)
+                        else {
                             continue;
                         };
+                        let cos_w = cosine * cosine;
                         let (fw, fh) = view.rgb.dimensions();
                         if fw < 2 || fh < 2 {
                             continue;
@@ -314,28 +299,6 @@ pub fn bake_texture_atlas_with<C: CameraModel<f64> + Sync, B: TextureBlendKernel
                         let Some(rgb_s) = sample_rgb_bilinear(view.rgb, uv.x, uv.y) else {
                             continue;
                         };
-                        if let Some(dm) = view.depth {
-                            let (dw, dh) = view.depth_dims;
-                            if dw > 0
-                                && dh > 0
-                                && dm.len() >= (dw as usize).saturating_mul(dh as usize)
-                            {
-                                let dx = ((uv.x / f64::from(fw)) * f64::from(dw))
-                                    .round()
-                                    .clamp(0.0, f64::from(dw - 1))
-                                    as u32;
-                                let dy = ((uv.y / f64::from(fh)) * f64::from(dh))
-                                    .round()
-                                    .clamp(0.0, f64::from(dh - 1))
-                                    as u32;
-                                let d_obs = dm[(dy * dw + dx) as usize];
-                                if !d_obs.is_finite()
-                                    || (pc.z - f64::from(d_obs)).abs() > cfg.depth_tol
-                                {
-                                    continue;
-                                }
-                            }
-                        }
                         // Smooth border feathering so camera edges never produce seam lines.
                         let edge_dist =
                             uv.x.min(uv.y)

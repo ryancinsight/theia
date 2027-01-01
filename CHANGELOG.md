@@ -2,6 +2,13 @@
 
 All notable changes to `theia` are documented in this file.
 
+## theia-mvs 0.1.2
+
+### Fixed
+
+- [patch] Vertex coloring and both texture blend strategies share camera projection and depth checks. Depth offsets use the checked native address range. Truncated maps and invalid observations exclude the affected view (#10).
+- [patch] Check rounded image bounds before narrowing projected coordinates. A distant vertex can no longer wrap to the first pixel (#11).
+
 ## theia-mvs 0.1.1
 
 ### Fixed

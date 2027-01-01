@@ -1,3 +1,10 @@
+# theia-mvs 0.1.2
+
+- [x] [patch] Check depth addresses around 2³² against independent integer offsets (#10).
+- [x] [patch] Compare both blend strategies and vertex colors for valid, absent and malformed maps and adjacent tolerance values (#10).
+- [x] [patch] Check half-pixel ties and reject projected coordinates beyond the image before narrowing (#11).
+- [ ] [patch] Integrate after #9 and verify hosted checks against main.
+
 # theia-mvs 0.1.1
 
 - [x] [patch] Verify the same front and back coverage for both blend strategies at three geometric scales (#7).
