@@ -875,6 +875,10 @@ fn pm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let span = max_d - min_d;
 
     // ACMH 8-arm multi-range 3-D plane propagation (matches CPU patchmatch.rs).
+    // Collect candidate neighbor indices first so `eval_zncc_multiview` has a single
+    // call site (keeps FXC register pressure and compile time low on DX12 WARP).
+    var cand_nbs: array<u32, 12>;
+    var n_cands = 0u;
     var card_dirs = array<vec2<i32>, 4>(
         vec2<i32>(-1, 0), vec2<i32>(1, 0), vec2<i32>(0, -1), vec2<i32>(0, 1)
     );
@@ -895,41 +899,16 @@ fn pm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;
             }
             if (si == 0u) {
-                let ray_nb_p = rays[nb_idx];
-                if (ray_nb_p.z > 0.0) {
-                    let nb_n = nb.normal_pad.xyz;
-                    let denom = dot(nb_n, ray0);
-                    if (denom < -1e-5) {
-                        let z_prop = (nb.depth_score.x * dot(nb_n, ray_nb_p.xyz)) / denom;
-                        if (z_prop >= min_d && z_prop <= max_d) {
-                            let sc = eval_zncc_multiview(gid.x, gid.y, z_prop, nb_n);
-                            if (sc.y > 0.5 && sc.x > cur.depth_score.y) {
-                                cur = GpuPlaneState(vec4<f32>(z_prop, sc.x, 0.0, 0.0), vec4<f32>(nb_n, 0.0));
-                            }
-                        }
-                    }
-                }
+                cand_nbs[n_cands] = nb_idx;
+                n_cands = n_cands + 1u;
             } else if (nb.depth_score.y > best_sc) {
                 best_sc = nb.depth_score.y;
                 best_nb = nb_idx;
             }
         }
         if (best_sc > -1.5) {
-            let nb = state_in[best_nb];
-            let ray_nb_p = rays[best_nb];
-            if (ray_nb_p.z > 0.0) {
-                let nb_n = nb.normal_pad.xyz;
-                let denom = dot(nb_n, ray0);
-                if (denom < -1e-5) {
-                    let z_prop = (nb.depth_score.x * dot(nb_n, ray_nb_p.xyz)) / denom;
-                    if (z_prop >= min_d && z_prop <= max_d) {
-                        let sc = eval_zncc_multiview(gid.x, gid.y, z_prop, nb_n);
-                        if (sc.y > 0.5 && sc.x > cur.depth_score.y) {
-                            cur = GpuPlaneState(vec4<f32>(z_prop, sc.x, 0.0, 0.0), vec4<f32>(nb_n, 0.0));
-                        }
-                    }
-                }
-            }
+            cand_nbs[n_cands] = best_nb;
+            n_cands = n_cands + 1u;
         }
     }
     var diag_dirs = array<vec2<i32>, 4>(
@@ -954,21 +933,29 @@ fn pm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         if (best_sc > -1.5) {
-            let nb = state_in[best_nb];
-            let ray_nb_p = rays[best_nb];
-            if (ray_nb_p.z > 0.0) {
-                let nb_n = nb.normal_pad.xyz;
-                let denom = dot(nb_n, ray0);
-                if (denom < -1e-5) {
-                    let z_prop = (nb.depth_score.x * dot(nb_n, ray_nb_p.xyz)) / denom;
-                    if (z_prop >= min_d && z_prop <= max_d) {
-                        let sc = eval_zncc_multiview(gid.x, gid.y, z_prop, nb_n);
-                        if (sc.y > 0.5 && sc.x > cur.depth_score.y) {
-                            cur = GpuPlaneState(vec4<f32>(z_prop, sc.x, 0.0, 0.0), vec4<f32>(nb_n, 0.0));
-                        }
-                    }
-                }
-            }
+            cand_nbs[n_cands] = best_nb;
+            n_cands = n_cands + 1u;
+        }
+    }
+    for (var ci = 0u; ci < n_cands; ci = ci + 1u) {
+        let nb_idx = cand_nbs[ci];
+        let nb = state_in[nb_idx];
+        let ray_nb_p = rays[nb_idx];
+        if (ray_nb_p.z <= 0.0) {
+            continue;
+        }
+        let nb_n = nb.normal_pad.xyz;
+        let denom = dot(nb_n, ray0);
+        if (denom >= -1e-5) {
+            continue;
+        }
+        let z_prop = (nb.depth_score.x * dot(nb_n, ray_nb_p.xyz)) / denom;
+        if (!(z_prop >= min_d && z_prop <= max_d)) {
+            continue;
+        }
+        let sc = eval_zncc_multiview(gid.x, gid.y, z_prop, nb_n);
+        if (sc.y > 0.5 && sc.x > cur.depth_score.y) {
+            cur = GpuPlaneState(vec4<f32>(z_prop, sc.x, 0.0, 0.0), vec4<f32>(nb_n, 0.0));
         }
     }
 
@@ -2266,35 +2253,47 @@ impl GpuMvsContext {
             else {
                 return Err(TheiaError::Numerical("PatchMatch bind groups missing"));
             };
-            let mut encoder =
-                self.device
-                    .inner()
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("theia-mvs-pm-encoder"),
-                    });
+            // Submit init and each step separately so DX12 WARP never hits TDR on multi-pass runs.
             {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("theia-mvs-pm-init-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pm_init);
-                pass.set_bind_group(0, bg_ba, &[0]);
-                pass.dispatch_workgroups(gx, gy, 1);
+                let mut encoder =
+                    self.device
+                        .inner()
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("theia-mvs-pm-init-encoder"),
+                        });
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("theia-mvs-pm-init-pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.pm_init);
+                    pass.set_bind_group(0, bg_ba, &[0]);
+                    pass.dispatch_workgroups(gx, gy, 1);
+                }
+                self.device.queue().submit(Some(encoder.finish()));
             }
             for step_idx in 1..total_steps {
                 let dyn_off = u32::try_from(step_idx * self.uniform_stride_pm).map_err(|_| {
                     TheiaError::Numerical("PatchMatch uniform dynamic offset overflow")
                 })?;
                 let bg = if step_idx % 2 == 1 { bg_ab } else { bg_ba };
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("theia-mvs-pm-step-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pm_step);
-                pass.set_bind_group(0, bg, &[dyn_off]);
-                pass.dispatch_workgroups(gx, gy, 1);
+                let mut encoder =
+                    self.device
+                        .inner()
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("theia-mvs-pm-step-encoder"),
+                        });
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("theia-mvs-pm-step-pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.pm_step);
+                    pass.set_bind_group(0, bg, &[dyn_off]);
+                    pass.dispatch_workgroups(gx, gy, 1);
+                }
+                self.device.queue().submit(Some(encoder.finish()));
             }
-            self.device.queue().submit(Some(encoder.finish()));
         }
 
         let host_state = self
