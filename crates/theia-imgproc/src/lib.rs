@@ -12,6 +12,7 @@ pub mod color;
 pub mod contours;
 pub mod enhance;
 pub mod filter;
+pub mod formats;
 pub mod resize;
 pub mod segmentation;
 pub mod warp;
@@ -19,8 +20,9 @@ pub mod warp;
 pub use consus_raster::DecodeLimits;
 
 pub use capture::{
-    OpticalExif, Photo, SensorDatabase, apply_orientation_rgb, encode_jpeg_gray, encode_png_rgb,
-    extract_exif_app1, parse_optical_exif,
+    DecodeOptions, DensityUnit, FocalEstimate, FocalEstimateSource, OpticalExif, Orientation,
+    OrientationPolicy, Photo, SensorDatabase, apply_orientation_rgb, encode_jpeg_gray,
+    encode_png_rgb, extract_exif_app1, parse_optical_exif,
 };
 pub use color::{
     demosaic_bayer_rggb, hsv_to_rgb, lab_to_rgb, linear_to_srgb, rgb_to_gray_rec709,
@@ -43,6 +45,10 @@ pub use filter::{
     box_filter, canny, clahe, clahe_masked_with_workspace, clahe_rgb_lab, clahe_with_workspace,
     gaussian_blur, gaussian_blur_f32, gaussian_kernel_1d, gradient_3x3, median_filter, scharr_3x3,
     sobel_3x3,
+};
+pub use formats::{
+    ImageFormat, decode_bmp_rgb, decode_netpbm_rgb, decode_png_rgb, decode_tiff_rgb,
+    extract_png_exif, sanitize_jpeg_for_fallback,
 };
 pub use resize::{
     AreaOr, BicubicKeys, ResampleKernel, gaussian_pyramid, resize, resize_area_gray,
