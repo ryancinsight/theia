@@ -41,8 +41,8 @@ pub use patchmatch::{
 };
 pub use patchmatch_pyramid::{
     PyramidPatchMatchConfig, PyramidPatchMatchWorkspace, ScaledCamera, ScaledMask,
-    patchmatch_mvs_pyramid, patchmatch_mvs_pyramid_with_workspace,
-    upsample_patchmatch_plane_projected,
+    patchmatch_mvs_pyramid, patchmatch_mvs_pyramid_geometric_batch,
+    patchmatch_mvs_pyramid_with_workspace, upsample_patchmatch_plane_projected,
 };
 pub use patchmatch_stereo::{
     PatchMatchStereoConfig, PatchMatchStereoResult, PatchMatchStereoWorkspace,

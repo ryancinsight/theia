@@ -49,8 +49,10 @@ pub struct PatchMatchConfig {
     pub min_depth: f64,
     /// Maximum camera Z-depth.
     pub max_depth: f64,
-    /// Half-size of square slanted patch window (`radius = 3` -> `7×7`).
+    /// Half-size of square slanted patch window (`radius = 3` -> `7×7`, `radius = 5` -> `11×11`).
     pub patch_radius: isize,
+    /// Sampling stride inside the patch window (`1` = dense, `2` = strided checkerboard).
+    pub patch_stride: usize,
     /// Number of alternating forward/backward propagation + random-refinement sweeps.
     pub iterations: usize,
     /// Minimum ZNCC score to retain a pixel's depth and normal estimate.
@@ -71,11 +73,28 @@ impl Default for PatchMatchConfig {
             min_depth: 0.5,
             max_depth: 10.0,
             patch_radius: 3,
+            patch_stride: 1,
             iterations: 4,
             min_zncc: 0.4,
             seed: 42,
             bilateral_gamma: 0.0,
             min_patch_std: 1e-3,
+        }
+    }
+}
+
+impl PatchMatchConfig {
+    /// Wide strided checkerboard preset (`11×11` receptive field, `36` samples at `stride = 2`)
+    /// capturing smooth low-texture shading gradients at lower compute than dense `7×7`.
+    #[must_use]
+    pub fn wide_slanted() -> Self {
+        Self {
+            patch_radius: 5,
+            patch_stride: 2,
+            min_patch_std: 1.5,
+            bilateral_gamma: 35.0,
+            iterations: 4,
+            ..Self::default()
         }
     }
 }
@@ -186,6 +205,7 @@ struct PatchMatchContext<'a, C: CameraModel<f64>> {
     h: usize,
     rays: Vec<Option<Vector3<f64>>>,
     radius: isize,
+    stride: usize,
     bilateral_lut: [f64; 256],
     use_bilateral: bool,
     min_patch_std: f64,
@@ -261,9 +281,10 @@ fn eval_slanted_zncc_single<C: CameraModel<f64>>(
     let mut count = 0_usize;
     let center_i = ctx.ref_raw[query.cy * ctx.w + query.cx];
 
-    for py in (cyi - rad) as usize..=(cyi + rad) as usize {
+    let stride = ctx.stride.max(1);
+    for py in ((cyi - rad) as usize..=(cyi + rad) as usize).step_by(stride) {
         let row_off = py * ctx.w;
-        for px in x_lo..=x_hi {
+        for px in (x_lo..=x_hi).step_by(stride) {
             let pidx = row_off + px;
             let ray_p = ctx.rays[pidx]?;
             if query.normal.dot(ray_p) >= -1e-6 {
@@ -649,6 +670,139 @@ pub fn patchmatch_mvs_geometric_with_workspace<
     )
 }
 
+fn compute_strided_ref_stats(
+    ref_raw: &[u8],
+    active: &mut [bool],
+    ref_stats: &mut [(f64, f64)],
+    dims: (usize, usize),
+    rad: usize,
+    stride: usize,
+    min_std: f64,
+) {
+    let (w, h) = dims;
+    for y in rad..h.saturating_sub(rad) {
+        let row_idx = y * w;
+        for x in rad..w.saturating_sub(rad) {
+            let idx = row_idx + x;
+            if !active[idx] {
+                continue;
+            }
+            let mut sum_r = 0.0_f64;
+            let mut sum_r2 = 0.0_f64;
+            let mut cnt = 0.0_f64;
+            let mut py = y - rad;
+            while py <= y + rad {
+                let r_off = py * w;
+                let mut px = x - rad;
+                while px <= x + rad {
+                    let v = f64::from(ref_raw[r_off + px]);
+                    sum_r += v;
+                    sum_r2 += v * v;
+                    cnt += 1.0;
+                    px += stride;
+                }
+                py += stride;
+            }
+            let inv_n = 1.0 / cnt.max(1.0);
+            let mean = sum_r * inv_n;
+            let std = (sum_r2 * inv_n - mean * mean).max(0.0).sqrt();
+            if std <= min_std {
+                active[idx] = false;
+            } else {
+                ref_stats[idx] = (mean, std);
+            }
+        }
+    }
+}
+
+fn try_acmh_arm_propagation<C: CameraModel<f64>>(
+    ctx: &PatchMatchContext<'_, C>,
+    prev: &[PlaneState],
+    x: usize,
+    y: usize,
+    ray0: Vector3<f64>,
+    limits: (isize, isize, isize, f64, f64),
+    cur: &mut PlaneState,
+) {
+    const CARDINAL_DIRS: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+    const CARDINAL_STEPS: [isize; 5] = [1, 3, 5, 11, 23];
+    const DIAG_DIRS: [(isize, isize); 4] = [(-1, -1), (1, -1), (-1, 1), (1, 1)];
+    const DIAG_STEPS: [isize; 3] = [2, 6, 12];
+    let (rad_i, x_end_i, y_end_i, min_d, max_d) = limits;
+    let w = ctx.w;
+
+    let eval_nb = |nb_idx: usize, cur: &mut PlaneState| {
+        let nb = prev[nb_idx];
+        if nb.score <= -1.5 {
+            return;
+        }
+        let Some(ray_nb) = ctx.rays[nb_idx] else {
+            return;
+        };
+        let d_plane = nb.depth * nb.normal.dot(ray_nb);
+        let denom = nb.normal.dot(ray0);
+        if denom >= -1e-6 {
+            return;
+        }
+        let z_prop = d_plane / denom;
+        if z_prop < min_d || z_prop > max_d || !z_prop.is_finite() {
+            return;
+        }
+        if let Some(sc) = eval_slanted_zncc_multiview(ctx, x, y, z_prop, nb.normal)
+            && sc > cur.score
+        {
+            *cur = PlaneState {
+                depth: z_prop,
+                normal: nb.normal,
+                score: sc,
+            };
+        }
+    };
+
+    for &(dx, dy) in &CARDINAL_DIRS {
+        let mut best_arm: Option<(usize, f64)> = None;
+        for &step in &CARDINAL_STEPS {
+            let nx = x as isize + dx * step;
+            let ny = y as isize + dy * step;
+            if nx < rad_i || ny < rad_i || nx >= x_end_i || ny >= y_end_i {
+                break;
+            }
+            let nb_idx = ny as usize * w + nx as usize;
+            let sc = prev[nb_idx].score;
+            if sc <= -1.5 {
+                continue;
+            }
+            if step == 1 {
+                eval_nb(nb_idx, cur);
+            } else if best_arm.is_none_or(|(_, bs)| sc > bs) {
+                best_arm = Some((nb_idx, sc));
+            }
+        }
+        if let Some((nb_idx, _)) = best_arm {
+            eval_nb(nb_idx, cur);
+        }
+    }
+
+    for &(dx, dy) in &DIAG_DIRS {
+        let mut best_arm: Option<(usize, f64)> = None;
+        for &step in &DIAG_STEPS {
+            let nx = x as isize + dx * step;
+            let ny = y as isize + dy * step;
+            if nx < rad_i || ny < rad_i || nx >= x_end_i || ny >= y_end_i {
+                break;
+            }
+            let nb_idx = ny as usize * w + nx as usize;
+            let sc = prev[nb_idx].score;
+            if sc > -1.5 && best_arm.is_none_or(|(_, bs)| sc > bs) {
+                best_arm = Some((nb_idx, sc));
+            }
+        }
+        if let Some((nb_idx, _)) = best_arm {
+            eval_nb(nb_idx, cur);
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn patchmatch_mvs_core<C: CameraModel<f64> + Sync, M: MaskPredicate + Sync>(
     cam: &C,
@@ -659,21 +813,8 @@ fn patchmatch_mvs_core<C: CameraModel<f64> + Sync, M: MaskPredicate + Sync>(
     gc: (Option<&PatchMatchResult>, f64, f64),
     ws: &mut PatchMatchWorkspace,
 ) -> PatchMatchResult {
-    const RB_OFFSETS: [(isize, isize); 12] = [
-        (-1, 0),
-        (1, 0),
-        (0, -1),
-        (0, 1),
-        (-3, 0),
-        (3, 0),
-        (0, -3),
-        (0, 3),
-        (-5, 0),
-        (5, 0),
-        (0, -5),
-        (0, 5),
-    ];
     let (init, gc_weight, gc_max_reproj) = gc;
+    let stride = cfg.patch_stride.max(1);
 
     let w = ref_img.width() as usize;
     let h = ref_img.height() as usize;
@@ -766,30 +907,42 @@ fn patchmatch_mvs_core<C: CameraModel<f64> + Sync, M: MaskPredicate + Sync>(
     let mut ref_stats = core::mem::take(&mut ws.ref_stats);
     ref_stats.clear();
     ref_stats.resize(n_pix, (0.0_f64, 0.0_f64));
-    let side = (2 * rad + 1) as f64;
-    let inv_patch_n = 1.0 / (side * side);
-    for y in rad..h.saturating_sub(rad) {
-        let row_idx = y * w;
-        let y0 = (y - rad) * sat_w;
-        let y1 = (y + rad + 1) * sat_w;
-        for x in rad..w.saturating_sub(rad) {
-            let idx = row_idx + x;
-            if !active[idx] {
-                continue;
-            }
-            let x0 = x - rad;
-            let x1 = x + rad + 1;
-            let sr = (sat_i[y1 + x1] + sat_i[y0 + x0] - sat_i[y1 + x0] - sat_i[y0 + x1]) as f64;
-            let srr =
-                (sat_i2[y1 + x1] + sat_i2[y0 + x0] - sat_i2[y1 + x0] - sat_i2[y0 + x1]) as f64;
-            let mean = sr * inv_patch_n;
-            let std = (srr * inv_patch_n - mean * mean).max(0.0).sqrt();
-            if std <= min_std {
-                active[idx] = false;
-            } else {
-                ref_stats[idx] = (mean, std);
+    if stride == 1 {
+        let side = (2 * rad + 1) as f64;
+        let inv_patch_n = 1.0 / (side * side);
+        for y in rad..h.saturating_sub(rad) {
+            let row_idx = y * w;
+            let y0 = (y - rad) * sat_w;
+            let y1 = (y + rad + 1) * sat_w;
+            for x in rad..w.saturating_sub(rad) {
+                let idx = row_idx + x;
+                if !active[idx] {
+                    continue;
+                }
+                let x0 = x - rad;
+                let x1 = x + rad + 1;
+                let sr = (sat_i[y1 + x1] + sat_i[y0 + x0] - sat_i[y1 + x0] - sat_i[y0 + x1]) as f64;
+                let srr =
+                    (sat_i2[y1 + x1] + sat_i2[y0 + x0] - sat_i2[y1 + x0] - sat_i2[y0 + x1]) as f64;
+                let mean = sr * inv_patch_n;
+                let std = (srr * inv_patch_n - mean * mean).max(0.0).sqrt();
+                if std <= min_std {
+                    active[idx] = false;
+                } else {
+                    ref_stats[idx] = (mean, std);
+                }
             }
         }
+    } else {
+        compute_strided_ref_stats(
+            ref_raw,
+            &mut active,
+            &mut ref_stats,
+            (w, h),
+            rad,
+            stride,
+            min_std,
+        );
     }
 
     // Precompute exact f64 source-to-reference back-projection UV maps once per source view
@@ -865,6 +1018,7 @@ fn patchmatch_mvs_core<C: CameraModel<f64> + Sync, M: MaskPredicate + Sync>(
         h,
         rays,
         radius: cfg.patch_radius,
+        stride,
         bilateral_lut: build_bilateral_lut(cfg.bilateral_gamma),
         use_bilateral,
         min_patch_std: min_std,
@@ -963,48 +1117,22 @@ fn patchmatch_mvs_core<C: CameraModel<f64> + Sync, M: MaskPredicate + Sync>(
                             && let Some(ray0) = ctx.rays[idx]
                         {
                             let mut cur = prev[idx];
-                            // 1. Spatial 3-D plane propagation from opposite-parity neighbors.
-                            for &(dx, dy) in &RB_OFFSETS {
-                                let nx = x as isize + dx;
-                                let ny = y as isize + dy;
-                                if nx < rad as isize
-                                    || ny < rad as isize
-                                    || nx >= x_end as isize
-                                    || ny >= y_end as isize
-                                {
-                                    continue;
-                                }
-                                let nb_idx = ny as usize * w + nx as usize;
-                                let nb = prev[nb_idx];
-                                if nb.score <= -1.5 {
-                                    continue;
-                                }
-                                let Some(ray_nb) = ctx.rays[nb_idx] else {
-                                    continue;
-                                };
-                                let d_plane = nb.depth * nb.normal.dot(ray_nb);
-                                let denom = nb.normal.dot(ray0);
-                                if denom >= -1e-6 {
-                                    continue;
-                                }
-                                let z_prop = d_plane / denom;
-                                if z_prop < cfg.min_depth
-                                    || z_prop > cfg.max_depth
-                                    || !z_prop.is_finite()
-                                {
-                                    continue;
-                                }
-                                if let Some(sc) =
-                                    eval_slanted_zncc_multiview(&ctx, x, y, z_prop, nb.normal)
-                                    && sc > cur.score
-                                {
-                                    cur = PlaneState {
-                                        depth: z_prop,
-                                        normal: nb.normal,
-                                        score: sc,
-                                    };
-                                }
-                            }
+                            // 1. ACMH 8-arm multi-range 3-D plane propagation.
+                            try_acmh_arm_propagation(
+                                &ctx,
+                                prev,
+                                x,
+                                y,
+                                ray0,
+                                (
+                                    rad as isize,
+                                    x_end as isize,
+                                    y_end as isize,
+                                    cfg.min_depth,
+                                    cfg.max_depth,
+                                ),
+                                &mut cur,
+                            );
 
                             // 2. Deterministic exponentially shrinking depth + normal refinement.
                             let mut rng = DeterministicRng::new(pixel_seed(cfg.seed, phase, x, y));
@@ -1162,6 +1290,7 @@ mod tests {
             min_depth: 1.5,
             max_depth: 4.0,
             patch_radius: 3,
+            patch_stride: 1,
             iterations: 4,
             min_zncc: 0.7,
             seed: 2026,
@@ -1319,6 +1448,7 @@ mod tests {
             min_depth: 1.5,
             max_depth: 4.0,
             patch_radius: 3,
+            patch_stride: 1,
             iterations: 4,
             min_zncc: 0.7,
             seed: 999,
@@ -1410,6 +1540,7 @@ mod tests {
             h,
             rays,
             radius: 3,
+            stride: 1,
             bilateral_lut: [1.0; 256],
             use_bilateral: false,
             min_patch_std: 1e-3,
@@ -1462,6 +1593,7 @@ mod tests {
             h,
             rays,
             radius: 3,
+            stride: 1,
             bilateral_lut: [1.0; 256],
             use_bilateral: false,
             min_patch_std: 1e-3,
@@ -1537,6 +1669,7 @@ mod tests {
             min_depth: 1.5,
             max_depth: 5.0,
             patch_radius: 3,
+            patch_stride: 1,
             iterations: 4,
             min_zncc: 0.45,
             seed: 123,
