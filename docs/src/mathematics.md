@@ -120,7 +120,11 @@ $$\underbrace{(U_\lambda - B W_\lambda^{-1} B^\top)}_{S}\,\Delta c = g_c - B W_\
 - **2-Pass Geometric-Consistency Slanted-Plane PatchMatch MVS (`theia_mvs::patchmatch`, `theia_mvs::gpu`):**
   propagates 3-D plane hypotheses $(z, n)$ via exact plane-induced homography
   $H = R_{\text{rel}} + (t_{\text{rel}} n^\top) / d_{\text{plane}}$, bilateral
-  ZNCC scoring with $O(WH)$ summed-area table reference statistics, dead-pixel
+  ZNCC scoring with $O(WH)$ summed-area table reference statistics (for `patch_stride = 1`),
+  strided checkerboard support (`PatchMatchConfig::wide_slanted()`: `patch_radius = 5, patch_stride = 2`
+  -> `11×11` receptive field in `36` samples, raising `dinoRing` foreground survival from
+  `67.1% → 97.1%`), **ACMH 8-arm multi-range propagation** (`±1, ±3, ±5, ±11, ±23 px` cardinal +
+  `±2, ±6, ±12 px` diagonal with best-of-arm selection in both CPU & WGSL shaders), dead-pixel
   variance culling, cached `f64` unprojection rays, and Pass-2 host-precomputed
   source-to-reference back-projection UV maps for forward–backward reprojection
   consistency.
@@ -135,6 +139,10 @@ $$\underbrace{(U_\lambda - B W_\lambda^{-1} B^\top)}_{S}\,\Delta c = g_c - B W_\
   (preserving exact slanted planes across arbitrary lens distortions), with
   opt-in ZNCC-gated coarse fallback (`coarse_fallback_zncc: None` by default so
   unmasked noisy backdrops stay clean in Pass 1; e.g. `Some(0.65)` when masked).
+  `patchmatch_mvs_pyramid_geometric_batch` runs full 2-pass GC + `filter_depth_maps`
+  across all views at `1/2×` scale first, eliminating backdrop noise before seeding
+  and safely filling remaining smooth fine-resolution interior gaps (`dinoRing` `48v`:
+  `66.0% → 99.3%` foreground coverage, `29,023 → 46,492` mesh faces).
 - **TSDF Fusion & Shadow-Aware Vertex Coloring (`theia_mvs::sparse_tsdf`):**
   integrates edge-preserving, viewing-angle-weighted signed truncated depth
   residuals in block-hashed `8×8×8` slabs and exports outward-oriented

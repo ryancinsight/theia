@@ -521,6 +521,7 @@ fn eval_zncc_single(
     let w = i32(params.dims_cfg.x);
     let h = i32(params.dims_cfg.y);
     let rad = i32(params.dims_cfg.w);
+    let stride = max(i32(params.bilateral_cfg.z + 0.5), 1);
     let sv = src_views[src_idx];
     let sw = sv.dims_off.x;
     let sh = sv.dims_off.y;
@@ -548,13 +549,13 @@ fn eval_zncc_single(
     var vs0 = 0.0;
     var count = 0u;
 
-    for (var dy = -rad; dy <= rad; dy = dy + 1) {
+    for (var dy = -rad; dy <= rad; dy = dy + stride) {
         let py = cy + dy;
         if (py < 0 || py >= h) {
             return vec2<f32>(0.0, 0.0);
         }
         let row_off = u32(py) * params.dims_cfg.x;
-        for (var dx = -rad; dx <= rad; dx = dx + 1) {
+        for (var dx = -rad; dx <= rad; dx = dx + stride) {
             let px = cx + dx;
             if (px < 0 || px >= w) {
                 return vec2<f32>(0.0, 0.0);
@@ -769,9 +770,10 @@ fn ref_patch_has_texture(cx: i32, cy: i32) -> bool {
     var sum_rr = 0.0;
     var vr0 = 0.0;
     var count = 0u;
-    for (var dy = -rad; dy <= rad; dy = dy + 1) {
+    let stride = max(i32(params.bilateral_cfg.z + 0.5), 1);
+    for (var dy = -rad; dy <= rad; dy = dy + stride) {
         let row_off = u32(cy + dy) * params.dims_cfg.x;
-        for (var dx = -rad; dx <= rad; dx = dx + 1) {
+        for (var dx = -rad; dx <= rad; dx = dx + stride) {
             let pidx = row_off + u32(cx + dx);
             let r_packed = rays[pidx];
             if (r_packed.z <= 0.0) {
@@ -872,34 +874,82 @@ fn pm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let max_d = params.depth_cfg.y;
     let span = max_d - min_d;
 
-    var offsets = array<vec2<i32>, 12>(
-        vec2<i32>(-1, 0), vec2<i32>(1, 0), vec2<i32>(0, -1), vec2<i32>(0, 1),
-        vec2<i32>(-3, 0), vec2<i32>(3, 0), vec2<i32>(0, -3), vec2<i32>(0, 3),
-        vec2<i32>(-5, 0), vec2<i32>(5, 0), vec2<i32>(0, -5), vec2<i32>(0, 5)
+    // ACMH 8-arm multi-range 3-D plane propagation (matches CPU patchmatch.rs).
+    // Collect candidate neighbor indices first so `eval_zncc_multiview` has a single
+    // call site (keeps FXC register pressure and compile time low on DX12 WARP).
+    var cand_nbs: array<u32, 12>;
+    var n_cands = 0u;
+    var card_dirs = array<vec2<i32>, 4>(
+        vec2<i32>(-1, 0), vec2<i32>(1, 0), vec2<i32>(0, -1), vec2<i32>(0, 1)
     );
-
-    for (var oi = 0u; oi < 12u; oi = oi + 1u) {
-        let nx = i32(gid.x) + offsets[oi].x;
-        let ny = i32(gid.y) + offsets[oi].y;
-        if (nx < rad || ny < rad || nx >= x_end || ny >= y_end) {
-            continue;
+    var card_steps = array<i32, 5>(1, 3, 5, 11, 23);
+    for (var di = 0u; di < 4u; di = di + 1u) {
+        var best_nb = 0u;
+        var best_sc = -1.5;
+        for (var si = 0u; si < 5u; si = si + 1u) {
+            let st = card_steps[si];
+            let nx = i32(gid.x) + card_dirs[di].x * st;
+            let ny = i32(gid.y) + card_dirs[di].y * st;
+            if (nx < rad || ny < rad || nx >= x_end || ny >= y_end) {
+                break;
+            }
+            let nb_idx = u32(ny) * w + u32(nx);
+            let nb = state_in[nb_idx];
+            if (nb.depth_score.y <= -1.5) {
+                continue;
+            }
+            if (si == 0u) {
+                cand_nbs[n_cands] = nb_idx;
+                n_cands = n_cands + 1u;
+            } else if (nb.depth_score.y > best_sc) {
+                best_sc = nb.depth_score.y;
+                best_nb = nb_idx;
+            }
         }
-        let nb_idx = u32(ny) * w + u32(nx);
+        if (best_sc > -1.5) {
+            cand_nbs[n_cands] = best_nb;
+            n_cands = n_cands + 1u;
+        }
+    }
+    var diag_dirs = array<vec2<i32>, 4>(
+        vec2<i32>(-1, -1), vec2<i32>(1, -1), vec2<i32>(-1, 1), vec2<i32>(1, 1)
+    );
+    var diag_steps = array<i32, 3>(2, 6, 12);
+    for (var di = 0u; di < 4u; di = di + 1u) {
+        var best_nb = 0u;
+        var best_sc = -1.5;
+        for (var si = 0u; si < 3u; si = si + 1u) {
+            let st = diag_steps[si];
+            let nx = i32(gid.x) + diag_dirs[di].x * st;
+            let ny = i32(gid.y) + diag_dirs[di].y * st;
+            if (nx < rad || ny < rad || nx >= x_end || ny >= y_end) {
+                break;
+            }
+            let nb_idx = u32(ny) * w + u32(nx);
+            let nb = state_in[nb_idx];
+            if (nb.depth_score.y > best_sc) {
+                best_sc = nb.depth_score.y;
+                best_nb = nb_idx;
+            }
+        }
+        if (best_sc > -1.5) {
+            cand_nbs[n_cands] = best_nb;
+            n_cands = n_cands + 1u;
+        }
+    }
+    for (var ci = 0u; ci < n_cands; ci = ci + 1u) {
+        let nb_idx = cand_nbs[ci];
         let nb = state_in[nb_idx];
-        if (nb.depth_score.y <= -1.5) {
-            continue;
-        }
         let ray_nb_p = rays[nb_idx];
         if (ray_nb_p.z <= 0.0) {
             continue;
         }
         let nb_n = nb.normal_pad.xyz;
-        let d_plane = nb.depth_score.x * dot(nb_n, ray_nb_p.xyz);
         let denom = dot(nb_n, ray0);
         if (denom >= -1e-5) {
             continue;
         }
-        let z_prop = d_plane / denom;
+        let z_prop = (nb.depth_score.x * dot(nb_n, ray_nb_p.xyz)) / denom;
         if (!(z_prop >= min_d && z_prop <= max_d)) {
             continue;
         }
@@ -1979,7 +2029,7 @@ impl GpuMvsContext {
                 cfg.min_zncc as f32,
                 0.0,
             ],
-            bilateral_cfg: [inv_gamma, min_std, 0.0, 0.0],
+            bilateral_cfg: [inv_gamma, min_std, cfg.patch_stride.max(1) as f32, 0.0],
             gc_cfg: [gc_weight as f32, gc_max_reproj as f32, has_init, 0.0],
         };
         let total_steps = 1usize
@@ -2203,35 +2253,47 @@ impl GpuMvsContext {
             else {
                 return Err(TheiaError::Numerical("PatchMatch bind groups missing"));
             };
-            let mut encoder =
-                self.device
-                    .inner()
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("theia-mvs-pm-encoder"),
-                    });
+            // Submit init and each step separately so DX12 WARP never hits TDR on multi-pass runs.
             {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("theia-mvs-pm-init-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pm_init);
-                pass.set_bind_group(0, bg_ba, &[0]);
-                pass.dispatch_workgroups(gx, gy, 1);
+                let mut encoder =
+                    self.device
+                        .inner()
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("theia-mvs-pm-init-encoder"),
+                        });
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("theia-mvs-pm-init-pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.pm_init);
+                    pass.set_bind_group(0, bg_ba, &[0]);
+                    pass.dispatch_workgroups(gx, gy, 1);
+                }
+                self.device.queue().submit(Some(encoder.finish()));
             }
             for step_idx in 1..total_steps {
                 let dyn_off = u32::try_from(step_idx * self.uniform_stride_pm).map_err(|_| {
                     TheiaError::Numerical("PatchMatch uniform dynamic offset overflow")
                 })?;
                 let bg = if step_idx % 2 == 1 { bg_ab } else { bg_ba };
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("theia-mvs-pm-step-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pm_step);
-                pass.set_bind_group(0, bg, &[dyn_off]);
-                pass.dispatch_workgroups(gx, gy, 1);
+                let mut encoder =
+                    self.device
+                        .inner()
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("theia-mvs-pm-step-encoder"),
+                        });
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("theia-mvs-pm-step-pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.pm_step);
+                    pass.set_bind_group(0, bg, &[dyn_off]);
+                    pass.dispatch_workgroups(gx, gy, 1);
+                }
+                self.device.queue().submit(Some(encoder.finish()));
             }
-            self.device.queue().submit(Some(encoder.finish()));
         }
 
         let host_state = self
