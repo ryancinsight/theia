@@ -1,6 +1,8 @@
 //! Mutual-nearest-neighbor descriptor matching with Lowe ratio test and motion coherence.
 
 use crate::descriptors::{hamming_distance, l1_distance_128};
+use crate::vocab::VocabIndex;
+use std::collections::BTreeSet;
 
 /// Verified correspondence `(query_idx, train_idx, distance)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +229,143 @@ pub fn match_sift(
     match_descriptors::<[u8; 128], L1Sift128>(query, train, max_distance, ratio)
 }
 
+/// Compile-time policy generating canonical deduplicated image pairs `(i, j)` with `i < j`.
+pub trait PairSchedule: Sync {
+    /// Generate canonical `(i, j)` pairs (`i < j < num_views`) to match.
+    fn generate_pairs(&self, num_views: usize) -> Vec<(usize, usize)>;
+}
+
+/// Exhaustive all-pairs matching schedule (`0 <= i < j < num_views`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExhaustivePairs;
+
+impl PairSchedule for ExhaustivePairs {
+    fn generate_pairs(&self, num_views: usize) -> Vec<(usize, usize)> {
+        let mut pairs =
+            Vec::with_capacity(num_views.saturating_mul(num_views.saturating_sub(1)) / 2);
+        for i in 0..num_views {
+            for j in (i + 1)..num_views {
+                pairs.push((i, j));
+            }
+        }
+        pairs
+    }
+}
+
+/// Sequential sliding-window matching schedule with optional cyclic wrap-around.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SequentialWindowPairs {
+    /// Number of forward neighbor views paired with each view (`step in 1..=window`).
+    pub window: usize,
+    /// When `true`, wrap indices modulo `num_views` to connect loop ends.
+    pub cyclic: bool,
+}
+
+impl PairSchedule for SequentialWindowPairs {
+    fn generate_pairs(&self, num_views: usize) -> Vec<(usize, usize)> {
+        if self.window == 0 || num_views < 2 {
+            return Vec::new();
+        }
+        let mut pairs = BTreeSet::new();
+        for i in 0..num_views {
+            for step in 1..=self.window {
+                let raw_j = i + step;
+                let j = if raw_j < num_views {
+                    raw_j
+                } else if self.cyclic {
+                    raw_j % num_views
+                } else {
+                    continue;
+                };
+                if j != i {
+                    pairs.insert((i.min(j), i.max(j)));
+                }
+            }
+        }
+        pairs.into_iter().collect()
+    }
+}
+
+/// Explicit caller-provided pair list, canonicalized, filtered, sorted, and deduplicated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExplicitPairs<'a>(pub &'a [(usize, usize)]);
+
+impl PairSchedule for ExplicitPairs<'_> {
+    fn generate_pairs(&self, num_views: usize) -> Vec<(usize, usize)> {
+        let mut pairs: Vec<(usize, usize)> = self
+            .0
+            .iter()
+            .copied()
+            .filter(|&(i, j)| i < num_views && j < num_views && i != j)
+            .map(|(i, j)| (i.min(j), i.max(j)))
+            .collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        pairs
+    }
+}
+
+/// Generate canonical deduplicated image pairs `(i, j)` (`i < j`) uniting top-`k`
+/// visual-vocabulary candidates from `vocab` with sequential window neighbors.
+///
+/// If `vocab` is already populated, [`VocabIndex::candidate_pairs`] is queried directly.
+/// If `vocab` is empty and `descriptors` is non-empty, a temporary index is built from
+/// `descriptors` via [`VocabIndex::add_sift_image`].
+#[must_use]
+pub fn generate_vocab_pairs(
+    vocab: &VocabIndex,
+    descriptors: &[&[[u8; 128]]],
+    top_k: usize,
+    sequential_window: usize,
+) -> Vec<(usize, usize)> {
+    if !vocab.is_empty() {
+        return vocab.candidate_pairs(sequential_window, top_k);
+    }
+    if descriptors.is_empty() {
+        return Vec::new();
+    }
+    let mut local = VocabIndex::new();
+    for &descs in descriptors {
+        local.add_sift_image(descs);
+    }
+    local.candidate_pairs(sequential_window, top_k)
+}
+
+/// Match descriptors across all image pairs produced by `schedule`, parallelized via `moirai`.
+///
+/// Returns `(i, query_idx, j, train_idx, distance)` tuples with `i < j`, deterministically
+/// sorted by `(i, j, query_idx, train_idx)` for bitwise-reproducible downstream track building.
+#[must_use]
+pub fn match_image_pairs<D: Sync, M: DescriptorMetric<D>, P: PairSchedule>(
+    descs: &[Vec<D>],
+    schedule: &P,
+    max_distance: u32,
+    ratio: f32,
+) -> Vec<(usize, usize, usize, usize, u32)> {
+    let pairs = schedule.generate_pairs(descs.len());
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let per_pair = moirai::map_collect_index_with::<moirai::Adaptive, _, _>(pairs.len(), |k| {
+        let (i, j) = pairs[k];
+        if i >= descs.len() || j >= descs.len() || i == j {
+            return Vec::new();
+        }
+        let (a, b) = (i.min(j), i.max(j));
+        match_descriptors::<D, M>(&descs[a], &descs[b], max_distance, ratio)
+            .into_iter()
+            .map(|m| (a, m.query_idx, b, m.train_idx, m.distance))
+            .collect()
+    });
+    let total: usize = per_pair.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for chunk in per_pair {
+        out.extend(chunk);
+    }
+    out.sort_unstable_by_key(|&(i, qi, j, ti, _)| (i, j, qi, ti));
+    out
+}
+
 /// Filter matches by local displacement coherence (`ritk-photogrammetry::features` policy).
 #[must_use]
 pub fn filter_motion_coherent(
@@ -440,5 +579,101 @@ mod tests {
         let zt_par = vec![[0u8; 128]; 128]; // 16_384 >= 16_384
         assert!(match_sift(&zq_seq, &zt_seq, 2500, 1.0).is_empty());
         assert!(match_sift(&zq_par, &zt_par, 2500, 1.0).is_empty());
+    }
+
+    #[test]
+    fn pair_schedules_exhaustive_sequential_explicit_and_vocab() {
+        assert_eq!(
+            ExhaustivePairs.generate_pairs(4),
+            vec![(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
+        );
+        assert!(ExhaustivePairs.generate_pairs(1).is_empty());
+
+        let linear = SequentialWindowPairs {
+            window: 2,
+            cyclic: false,
+        };
+        assert_eq!(
+            linear.generate_pairs(4),
+            vec![(0, 1), (0, 2), (1, 2), (1, 3), (2, 3)]
+        );
+
+        let cyclic = SequentialWindowPairs {
+            window: 1,
+            cyclic: true,
+        };
+        assert_eq!(
+            cyclic.generate_pairs(4),
+            vec![(0, 1), (0, 3), (1, 2), (2, 3)]
+        );
+        assert!(
+            SequentialWindowPairs {
+                window: 0,
+                cyclic: true,
+            }
+            .generate_pairs(4)
+            .is_empty()
+        );
+
+        let raw_pairs = [(3, 1), (1, 3), (2, 2), (0, 9), (2, 0)];
+        let explicit = ExplicitPairs(&raw_pairs);
+        assert_eq!(explicit.generate_pairs(4), vec![(0, 2), (1, 3)]);
+
+        // Vocab helper works with both empty and pre-populated VocabIndex.
+        let make_desc = |seed: u8| -> [u8; 128] {
+            let mut d = [0u8; 128];
+            for (k, slot) in d.iter_mut().enumerate() {
+                *slot = seed
+                    .wrapping_mul(29)
+                    .wrapping_add((k as u8).wrapping_mul(11));
+            }
+            d
+        };
+        let v0: Vec<_> = (0..12u8).map(make_desc).collect();
+        let v1: Vec<_> = (50..62u8).map(make_desc).collect();
+        let v2: Vec<_> = (100..112u8).map(make_desc).collect();
+        let v3: Vec<_> = (0..12u8).map(make_desc).collect(); // revisits v0
+        let refs: Vec<&[[u8; 128]]> = vec![&v0, &v1, &v2, &v3];
+        let from_empty = generate_vocab_pairs(&VocabIndex::new(), &refs, 1, 1);
+        assert!(from_empty.contains(&(0, 1)));
+        assert!(from_empty.contains(&(0, 3)));
+        let mut pre = VocabIndex::new();
+        for &r in &refs {
+            pre.add_sift_image(r);
+        }
+        assert_eq!(generate_vocab_pairs(&pre, &[], 1, 1), from_empty);
+    }
+
+    #[test]
+    fn match_image_pairs_is_deterministic_and_sorted() {
+        let mk = |vals: &[u8]| vals.to_vec();
+        let descs = vec![
+            mk(&[10, 50, 90]),
+            mk(&[91, 11, 52]),
+            mk(&[51, 92, 12]),
+            mk(&[10, 50, 90]),
+        ];
+        let run1 = match_image_pairs::<u8, AbsDiffU8, _>(&descs, &ExhaustivePairs, 5, 0.8);
+        let run2 = match_image_pairs::<u8, AbsDiffU8, _>(&descs, &ExhaustivePairs, 5, 0.8);
+        assert_eq!(run1, run2);
+        assert!(!run1.is_empty());
+        // Verify strict canonical sort order (i, j, query_idx, train_idx) and i < j.
+        for w in run1.windows(2) {
+            let (i0, q0, j0, t0, _) = w[0];
+            let (i1, q1, j1, t1, _) = w[1];
+            assert!(i0 < j0 && i1 < j1);
+            assert!((i0, j0, q0, t0) < (i1, j1, q1, t1));
+        }
+        // Sequential window excludes (0, 3) when window == 1 and cyclic == false.
+        let seq = match_image_pairs::<u8, AbsDiffU8, _>(
+            &descs,
+            &SequentialWindowPairs {
+                window: 1,
+                cyclic: false,
+            },
+            5,
+            0.8,
+        );
+        assert!(seq.iter().all(|&(i, _, j, _, _)| j - i == 1));
     }
 }

@@ -36,8 +36,9 @@ pub use flow::{
     calc_optical_flow_farneback, calc_optical_flow_pyr_lk, dense_optical_flow_lk,
 };
 pub use matcher::{
-    DescriptorMetric, FeatureMatch, Hamming256, L1Sift128, filter_motion_coherent,
-    match_descriptors, match_orb, match_sift,
+    DescriptorMetric, ExhaustivePairs, ExplicitPairs, FeatureMatch, Hamming256, L1Sift128,
+    PairSchedule, SequentialWindowPairs, filter_motion_coherent, generate_vocab_pairs,
+    match_descriptors, match_image_pairs, match_orb, match_sift,
 };
 pub use tracking::KalmanFilter3D;
 pub use vocab::{ImageCandidate, VocabIndex};

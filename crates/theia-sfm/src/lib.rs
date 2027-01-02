@@ -15,7 +15,8 @@ pub mod pose_graph;
 pub mod tracks;
 
 pub use ba::{
-    BaObservation, BaReport, BundleAdjuster, DenseCholesky, IterativePcg, SchurSolver, SparseLu,
+    BaObservation, BaReport, BundleAdjuster, DenseCholesky, IntrinsicPrior, IterativePcg,
+    SchurSolver, SparseLu,
 };
 pub use bal::{BalConvention, BalProblem};
 pub use incremental::{

@@ -27,6 +27,30 @@ pub struct BaObservation {
     pub uv: Vector2<f64>,
 }
 
+/// Soft Gaussian focal-length prior and hard focal/distortion drift guards for shared-intrinsics BA.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IntrinsicPrior {
+    /// Optional anchor focal length in pixels (`None` disables the focal prior and focal bounds).
+    pub focal_prior: Option<f64>,
+    /// Relative 1-sigma Gaussian uncertainty around `focal_prior` (e.g. `0.35` for ±35%).
+    pub focal_sigma_rel: f64,
+    /// Hard relative bounds `(min_rel, max_rel)` multiplying `focal_prior`.
+    pub focal_bounds_rel: (f64, f64),
+    /// Maximum allowed absolute value of distortion parameters (indices after `cy_idx`).
+    pub max_radial_k: f64,
+}
+
+impl Default for IntrinsicPrior {
+    fn default() -> Self {
+        Self {
+            focal_prior: None,
+            focal_sigma_rel: 0.35,
+            focal_bounds_rel: (0.5, 2.0),
+            max_radial_k: 0.5,
+        }
+    }
+}
+
 /// Summary report returned after bundle adjustment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BaReport {
@@ -2235,12 +2259,10 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
     /// marked `true` in `optimize_param` (length `C::NUM_PARAMS`), enabling e.g. `(f, k1)`
     /// self-calibration while holding principal point `(cx, cy)` fixed.
     ///
-    /// Uses the same parallel, zero-`w_entries`, zero-per-iteration-churn point-bucketed CSR Schur
-    /// engine (and block-sparse CSR solves for `SparseLu`/`IterativePcg`) as pose-only BA.
+    /// Delegates to [`Self::optimize_shared_intrinsics_with_prior`] using [`IntrinsicPrior::default`].
     ///
     /// # Errors
     /// Returns [`TheiaError::Numerical`] on invalid lengths, allocation overflow, or projection failure.
-    #[allow(clippy::too_many_lines)]
     pub fn optimize_shared_intrinsics_masked(
         &self,
         cam: &mut C,
@@ -2249,6 +2271,37 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
         obs: &[BaObservation],
         fixed_cameras: &[bool],
         optimize_param: &[bool],
+    ) -> Result<BaReport> {
+        self.optimize_shared_intrinsics_with_prior(
+            cam,
+            poses,
+            points,
+            obs,
+            fixed_cameras,
+            optimize_param,
+            IntrinsicPrior::default(),
+        )
+    }
+
+    /// Jointly optimize camera poses, 3-D points, and the subset of shared camera intrinsics
+    /// marked `true` in `optimize_param` (length `C::NUM_PARAMS`) with optional Gaussian focal
+    /// regularization and hard focal/distortion drift guards supplied by `prior`.
+    ///
+    /// Uses the same parallel, zero-`w_entries`, zero-per-iteration-churn point-bucketed CSR Schur
+    /// engine (and block-sparse CSR solves for `SparseLu`/`IterativePcg`) as pose-only BA.
+    ///
+    /// # Errors
+    /// Returns [`TheiaError::Numerical`] on invalid lengths, allocation overflow, or projection failure.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub fn optimize_shared_intrinsics_with_prior(
+        &self,
+        cam: &mut C,
+        poses: &mut [CameraPose],
+        points: &mut [Vector3<f64>],
+        obs: &[BaObservation],
+        fixed_cameras: &[bool],
+        optimize_param: &[bool],
+        prior: IntrinsicPrior,
     ) -> Result<BaReport> {
         let n_cams = poses.len();
         let n_pts = points.len();
@@ -2259,9 +2312,45 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
             ));
         }
 
-        let (mut cur_cost, initial_rms_px) = self
+        // CameraModel invariant across all models: focal params are `0..cx_idx`,
+        // principal point is `[cx_idx, cy_idx]`, and distortion params are `(cy_idx + 1)..n_p`.
+        let [cx_idx, cy_idx] = C::PRINCIPAL_POINT_INDICES;
+        let focal_end = cx_idx.min(n_p);
+        let dist_start = cy_idx.saturating_add(1).min(n_p);
+        let focal_weight = prior
+            .focal_prior
+            .filter(|&f0| {
+                f0.is_finite()
+                    && f0 > 0.0
+                    && prior.focal_sigma_rel.is_finite()
+                    && prior.focal_sigma_rel > 0.0
+            })
+            .map(|f0| {
+                let sigma = f0 * prior.focal_sigma_rel;
+                (f0, 1.0 / (sigma * sigma))
+            });
+        // Matches `RobustLoss::cost` scaling (`r^2`, not `0.5 * r^2`): `E_prior = sum w_f (f - f0)^2`.
+        let focal_prior_cost = |params: &[f64]| -> f64 {
+            let Some((f0, w_f)) = focal_weight else {
+                return 0.0;
+            };
+            let mut cost = 0.0_f64;
+            for a in 0..focal_end {
+                if optimize_param[a] {
+                    let diff = params[a] - f0;
+                    cost += w_f * diff * diff;
+                }
+            }
+            cost
+        };
+
+        let mut cur_params = [0.0_f64; 9];
+        let mut cand_params = [0.0_f64; 9];
+        cam.write_params(&mut cur_params[..n_p]);
+        let (raw_init_cost, initial_rms_px) = self
             .rms_and_cost_shared(cam, poses, points, obs)
             .ok_or(TheiaError::Numerical("initial BA projection failed"))?;
+        let mut cur_cost = raw_init_cost + focal_prior_cost(&cur_params[..n_p]);
         let mut cur_rms = initial_rms_px;
         let mut lambda = 1e-3_f64;
         let mut nu = 4.0_f64;
@@ -2291,8 +2380,6 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
         let mut rhs = vec![0.0_f64; cam_dim];
         let mut cand_poses = poses.to_vec();
         let mut cand_pts = points.to_vec();
-        let mut cur_params = [0.0_f64; 9];
-        let mut cand_params = [0.0_f64; 9];
         let loss = self.loss;
 
         for lm_iter in 0..self.max_iterations {
@@ -2369,6 +2456,18 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 }
             }
 
+            if let Some((f0, w_f)) = focal_weight {
+                cam.write_params(&mut cur_params[..n_p]);
+                let (layout, vals) = reduced.split_layout_and_values_mut();
+                for a in 0..focal_end {
+                    if optimize_param[a] {
+                        layout.add_intr_sym(vals, intr_off, a, a, w_f);
+                        u_diag[intr_off + a] += w_f;
+                        rhs[intr_off + a] += w_f * (f0 - cur_params[a]);
+                    }
+                }
+            }
+
             reduced.apply_damping_and_fixed(
                 &DampingSpec {
                     fixed_cameras,
@@ -2396,6 +2495,28 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 } else {
                     cur_params[a]
                 };
+            }
+            let focal_out_of_bounds = prior
+                .focal_prior
+                .filter(|&f0| f0.is_finite() && f0 > 0.0)
+                .is_some_and(|f0| {
+                    let (lo, hi) = prior.focal_bounds_rel;
+                    lo.is_finite()
+                        && hi.is_finite()
+                        && lo >= 0.0
+                        && lo <= hi
+                        && (0..focal_end).any(|a| {
+                            optimize_param[a]
+                                && (cand_params[a] < f0 * lo || cand_params[a] > f0 * hi)
+                        })
+                });
+            let max_k = prior.max_radial_k.abs();
+            let radial_out_of_bounds = max_k.is_finite()
+                && (dist_start..n_p).any(|a| optimize_param[a] && cand_params[a].abs() > max_k);
+            if focal_out_of_bounds || radial_out_of_bounds {
+                lambda = (lambda * nu).min(1e9);
+                nu = (nu * 2.0).min(1e6);
+                continue;
             }
             let Ok(cand_cam) = cam.with_params(&cand_params[..n_p]) else {
                 lambda = (lambda * nu).min(1e9);
@@ -2478,8 +2599,10 @@ impl<C: CameraModel<f64>, L: RobustLoss<f64>, S: SchurSolver> BundleAdjuster<C, 
                 );
             }
 
-            if let Some((new_cost, new_rms)) =
-                self.rms_and_cost_shared(&cand_cam, &cand_poses, &cand_pts, obs)
+            let cand_eval = self
+                .rms_and_cost_shared(&cand_cam, &cand_poses, &cand_pts, obs)
+                .map(|(raw_cost, rms)| (raw_cost + focal_prior_cost(&cand_params[..n_p]), rms));
+            if let Some((new_cost, new_rms)) = cand_eval
                 && new_cost < cur_cost
             {
                 let pred_red = Self::schur_predicted_reduction(
@@ -3113,5 +3236,112 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn intrinsic_prior_guards_near_planar_runaway_and_recovers_3d_orbit() {
+        // 1. Near-planar low-parallax scene with noisy observations: prior prevents focal runaway.
+        let gt_planar_cam = SimpleRadial::try_new(1000.0, 640.0, 480.0, 0.0).unwrap();
+        let planar_poses = [
+            CameraPose::identity(),
+            CameraPose::new(
+                so3_exp(Vector3::new(0.0, -0.02, 0.0)),
+                Vector3::new(0.18, 0.0, 0.02),
+            ),
+            CameraPose::new(
+                so3_exp(Vector3::new(0.0, 0.02, 0.0)),
+                Vector3::new(-0.18, 0.0, 0.02),
+            ),
+            CameraPose::new(
+                so3_exp(Vector3::new(0.015, 0.0, 0.0)),
+                Vector3::new(0.0, -0.14, 0.01),
+            ),
+        ];
+        let mut planar_pts = Vec::new();
+        for ix in -2_i32..=2 {
+            for iy in -2_i32..=2 {
+                // Nearly planar wall at z = 6.0 m with tiny depth relief.
+                let z = 6.0 + 0.01 * f64::from((ix * 3 + iy) % 3);
+                planar_pts.push(Vector3::new(f64::from(ix) * 0.5, f64::from(iy) * 0.4, z));
+            }
+        }
+        let mut planar_obs = project_rig_obs(&gt_planar_cam, &planar_poses, &planar_pts);
+        for (k, o) in planar_obs.iter_mut().enumerate() {
+            // Deterministic symmetric pixel noise to excite focal-depth ambiguity.
+            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+            o.uv.x += sign * 0.4;
+            o.uv.y -= sign * 0.3;
+        }
+        let fixed = [true, false, false, false];
+        let mask = [true, false, false, true];
+        let prior = IntrinsicPrior {
+            focal_prior: Some(1000.0),
+            focal_sigma_rel: 0.35,
+            focal_bounds_rel: (0.5, 2.0),
+            max_radial_k: 0.5,
+        };
+        let mut reg_cam = SimpleRadial::try_new(1000.0, 640.0, 480.0, 0.0).unwrap();
+        let mut p_reg = planar_poses.to_vec();
+        let mut x_reg = planar_pts;
+        let _ = BundleAdjuster::new(HuberLoss { delta: 5.0 }, DenseCholesky, 30)
+            .optimize_shared_intrinsics_with_prior(
+                &mut reg_cam,
+                &mut p_reg,
+                &mut x_reg,
+                &planar_obs,
+                &fixed,
+                &mask,
+                prior,
+            )
+            .unwrap();
+        assert!(
+            (500.0..=2000.0).contains(&reg_cam.f),
+            "focal escaped bounds: {}",
+            reg_cam.f
+        );
+        assert!(
+            (reg_cam.f - 1000.0).abs() < 250.0,
+            "focal drifted excessively on near-planar scene: {}",
+            reg_cam.f
+        );
+        assert!(
+            reg_cam.k1.abs() <= 0.5,
+            "radial k1 escaped guard: {}",
+            reg_cam.k1
+        );
+
+        // 2. Well-conditioned 3-D orbit starting at +10% wrong focal length still recovers ground truth.
+        let gt_cam = SimpleRadial::try_new(1000.0, 640.0, 480.0, -0.06).unwrap();
+        let (mut orbit_poses, mut orbit_pts) = make_self_cal_rig();
+        let orbit_obs = project_rig_obs(&gt_cam, &orbit_poses, &orbit_pts);
+        let mut est_cam = SimpleRadial::try_new(1100.0, 640.0, 480.0, 0.0).unwrap();
+        let orbit_prior = IntrinsicPrior {
+            focal_prior: Some(1100.0),
+            focal_sigma_rel: 0.35,
+            focal_bounds_rel: (0.5, 2.0),
+            max_radial_k: 0.5,
+        };
+        let rep = BundleAdjuster::new(HuberLoss { delta: 5.0 }, DenseCholesky, 30)
+            .optimize_shared_intrinsics_with_prior(
+                &mut est_cam,
+                &mut orbit_poses,
+                &mut orbit_pts,
+                &orbit_obs,
+                &fixed,
+                &mask,
+                orbit_prior,
+            )
+            .unwrap();
+        assert!(rep.final_rms_px < 0.05, "orbit rms={}", rep.final_rms_px);
+        assert!(
+            (est_cam.f - 1000.0).abs() < 5.0,
+            "expected f~1000 despite prior at 1100, got {}",
+            est_cam.f
+        );
+        assert!(
+            (est_cam.k1 - (-0.06)).abs() < 0.01,
+            "expected k1~-0.06, got {}",
+            est_cam.k1
+        );
     }
 }
