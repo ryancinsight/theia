@@ -1376,8 +1376,36 @@ pub struct DisparityCompletionResult {
     pub iterations: usize,
 }
 
-fn init_epipolar_half_occlusion(disp: &mut [f32], guide: &[u8], w: usize, h: usize) {
+#[inline]
+fn est_slope_left(orig: &[f32], row: usize, lx: usize) -> f32 {
+    for step in 1..=2usize {
+        if lx >= step {
+            let v = orig[row + lx - step];
+            if v.is_finite() {
+                return ((orig[row + lx] - v) / step as f32).clamp(-0.6, 0.6);
+            }
+        }
+    }
+    0.0
+}
+
+#[inline]
+fn est_slope_right(orig: &[f32], row: usize, w: usize, rx: usize) -> f32 {
+    for step in 1..=2usize {
+        if rx + step < w {
+            let v = orig[row + rx + step];
+            if v.is_finite() {
+                return ((v - orig[row + rx]) / step as f32).clamp(-0.6, 0.6);
+            }
+        }
+    }
+    0.0
+}
+
+fn init_epipolar_half_occlusion(disp: &mut [f32], w: usize, h: usize) -> Vec<f32> {
+    let n = w * h;
     let orig = disp.to_vec();
+    let mut bg_cap = vec![f32::INFINITY; n];
     let mut sum_valid = 0.0_f64;
     let mut cnt_valid = 0usize;
     for &v in &orig {
@@ -1399,36 +1427,63 @@ fn init_epipolar_half_occlusion(disp: &mut [f32], guide: &[u8], w: usize, h: usi
                 continue;
             }
             let mut left = None;
+            let mut lx_found = 0usize;
             for lx in (0..x).rev() {
                 if orig[row + lx].is_finite() {
-                    left = Some((orig[row + lx], guide[row + lx]));
+                    left = Some(orig[row + lx]);
+                    lx_found = lx;
                     break;
                 }
             }
             let mut right = None;
+            let mut rx_found = 0usize;
             for rx in (x + 1)..w {
                 if orig[row + rx].is_finite() {
-                    right = Some((orig[row + rx], guide[row + rx]));
+                    right = Some(orig[row + rx]);
+                    rx_found = rx;
                     break;
                 }
             }
             disp[idx] = match (left, right) {
-                (Some((dl, il)), Some((dr, ir))) => {
-                    if (dl - dr).abs() > 1.5 {
-                        // Epipolar half-occlusion law: occluded bands belong to the background (smaller d).
-                        dl.min(dr)
-                    } else if guide[idx].abs_diff(il) <= guide[idx].abs_diff(ir) {
-                        dl
+                (Some(dl), Some(dr)) => {
+                    let gap_span = (rx_found - lx_found) as f32;
+                    let s_l = est_slope_left(&orig, row, lx_found);
+                    let s_r = est_slope_right(&orig, row, w, rx_found);
+                    let d_pred = dl + 0.5 * (s_l + s_r) * gap_span;
+                    if (d_pred - dr).abs() > 1.5 && (dl - dr).abs() > 1.5 {
+                        // Epipolar half-occlusion law: occluded bands belong to background (smaller d).
+                        // Disconnect foreground Dirichlet boundaries so biharmonic fill never bleeds upward.
+                        let d_bg = dl.min(dr);
+                        bg_cap[idx] = d_bg + 1.5;
+                        d_bg
                     } else {
-                        dr
+                        let t = (x - lx_found) as f32 / gap_span.max(1.0);
+                        dl * (1.0 - t) + dr * t
                     }
                 }
-                (Some((dl, _)), None) => dl,
-                (None, Some((dr, _))) => dr,
-                (None, None) => fallback,
+                (Some(dl), None) => dl,
+                (None, Some(dr)) => {
+                    bg_cap[idx] = dr + 1.5;
+                    dr
+                }
+                (None, None) => {
+                    let mut up_down = None;
+                    for dist in 1..h {
+                        if y >= dist && orig[(y - dist) * w + x].is_finite() {
+                            up_down = Some(orig[(y - dist) * w + x]);
+                            break;
+                        }
+                        if y + dist < h && orig[(y + dist) * w + x].is_finite() {
+                            up_down = Some(orig[(y + dist) * w + x]);
+                            break;
+                        }
+                    }
+                    up_down.unwrap_or(fallback)
+                }
             };
         }
     }
+    bg_cap
 }
 
 struct VariationalSystem<'a> {
@@ -1683,43 +1738,130 @@ fn geodesic_confidence(
         .collect()
 }
 
-fn build_edge_conductance(
+fn build_edge_conductance_bg(
     raw_g: &[u8],
+    raw_disp: &[f32],
+    bg_cap: &[f32],
     w: usize,
     h: usize,
-    edge_sigma: f32,
-    min_conductance: f32,
-) -> (Vec<f64>, Vec<f64>) {
+    cfg: VariationalFillConfig,
+) -> (Vec<f64>, Vec<f64>, bool) {
     let n = w * h;
-    let sig = f64::from(if edge_sigma.is_finite() {
-        edge_sigma.max(0.5)
+    let sig = f64::from(if cfg.edge_sigma.is_finite() {
+        cfg.edge_sigma.max(0.5)
     } else {
         10.0
     });
-    let g_min = f64::from(if min_conductance.is_finite() {
-        min_conductance.clamp(1e-6, 1.0)
+    let g_min = f64::from(if cfg.min_conductance.is_finite() {
+        cfg.min_conductance.clamp(1e-6, 1.0)
     } else {
         1e-3
     });
     let mut gx = vec![g_min; n];
     let mut gy = vec![g_min; n];
+    let mut has_jump_cut = false;
+    let is_fg_cut = |p: usize, q: usize| -> bool {
+        (bg_cap[p].is_finite() && raw_disp[q].is_finite() && raw_disp[q] > bg_cap[p])
+            || (bg_cap[q].is_finite() && raw_disp[p].is_finite() && raw_disp[p] > bg_cap[q])
+    };
     for y in 0..h {
         let row = y * w;
         for x in 0..w {
             let p = row + x;
             if x + 1 < w {
-                gx[p] = (-f64::from(raw_g[p].abs_diff(raw_g[p + 1])) / sig)
-                    .exp()
-                    .max(g_min);
+                if is_fg_cut(p, p + 1) {
+                    gx[p] = 0.0;
+                    has_jump_cut = true;
+                } else {
+                    gx[p] = (-f64::from(raw_g[p].abs_diff(raw_g[p + 1])) / sig)
+                        .exp()
+                        .max(g_min);
+                }
             }
             if y + 1 < h {
-                gy[p] = (-f64::from(raw_g[p].abs_diff(raw_g[p + w])) / sig)
-                    .exp()
-                    .max(g_min);
+                if is_fg_cut(p, p + w) {
+                    gy[p] = 0.0;
+                    has_jump_cut = true;
+                } else {
+                    gy[p] = (-f64::from(raw_g[p].abs_diff(raw_g[p + w])) / sig)
+                        .exp()
+                        .max(g_min);
+                }
             }
         }
     }
-    (gx, gy)
+    (gx, gy, has_jump_cut)
+}
+
+fn bilateral_median_filled_only(
+    disp: &mut [f32],
+    filled_mask: &[bool],
+    bg_cap: &[f32],
+    guide: &[u8],
+    w: usize,
+    h: usize,
+    edge_sigma: f32,
+) {
+    let rad = 4_isize;
+    let sig = if edge_sigma.is_finite() {
+        edge_sigma.max(0.5)
+    } else {
+        10.0
+    };
+    let inv_sig = -1.0 / sig;
+    let lut: [f32; 256] = core::array::from_fn(|d| (d as f32 * inv_sig).exp());
+    let orig = disp.to_vec();
+    let wi = w as isize;
+    let hi = h as isize;
+    let mut items: Vec<(f32, f32)> = Vec::with_capacity(81);
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let p = row + x;
+            if !filled_mask[p] {
+                continue;
+            }
+            let cap = bg_cap[p];
+            let cg = guide[p];
+            items.clear();
+            let mut sum_w = 0.0_f32;
+            for dy in -rad..=rad {
+                let ny = y as isize + dy;
+                if ny < 0 || ny >= hi {
+                    continue;
+                }
+                let nrow = ny as usize * w;
+                for dx in -rad..=rad {
+                    let nx = x as isize + dx;
+                    if nx < 0 || nx >= wi {
+                        continue;
+                    }
+                    let q = nrow + nx as usize;
+                    let d = orig[q];
+                    if !d.is_finite() || (cap.is_finite() && d > cap) {
+                        continue;
+                    }
+                    let anchor = if filled_mask[q] { 0.5 } else { 1.0 };
+                    let wt = anchor * lut[usize::from(guide[q].abs_diff(cg))];
+                    items.push((d, wt));
+                    sum_w += wt;
+                }
+            }
+            if items.len() < 3 || sum_w <= 1e-6 {
+                continue;
+            }
+            items.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let half = 0.5 * sum_w;
+            let mut acc = 0.0_f32;
+            for &(d, wt) in &items {
+                acc += wt;
+                if acc >= half {
+                    disp[p] = d;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 fn solve_variational_pcg(
@@ -1828,9 +1970,10 @@ pub fn complete_disparity_variational(
     }
     let mut disp = raw_disp[..n].to_vec();
     let raw_g = guide.as_raw();
-    init_epipolar_half_occlusion(&mut disp, raw_g, w, h);
+    let bg_cap = init_epipolar_half_occlusion(&mut disp, w, h);
 
-    let (gx, gy) = build_edge_conductance(raw_g, w, h, cfg.edge_sigma, cfg.min_conductance);
+    let (gx, gy, has_jump_cut) =
+        build_edge_conductance_bg(raw_g, &raw_disp[..n], &bg_cap, w, h, cfg);
     let alpha = f64::from(if cfg.membrane_weight.is_finite() {
         cfg.membrane_weight.max(0.0)
     } else {
@@ -1850,6 +1993,8 @@ pub fn complete_disparity_variational(
         gy: &gy,
         alpha: if alpha == 0.0 && beta == 0.0 {
             1.0
+        } else if alpha == 0.0 && has_jump_cut {
+            0.05
         } else {
             alpha
         },
@@ -1860,6 +2005,17 @@ pub fn complete_disparity_variational(
     let iters = solve_variational_pcg(&sys, &mut d_full, cfg.max_iters, cfg.rel_tol);
     for &pix in &gap_pixels {
         disp[pix] = d_full[pix] as f32;
+    }
+    if has_jump_cut {
+        bilateral_median_filled_only(
+            &mut disp,
+            &filled_mask,
+            &bg_cap,
+            raw_g,
+            w,
+            h,
+            cfg.edge_sigma,
+        );
     }
     let final_energy = sys.energy(&d_full);
     let confidence = geodesic_confidence(
@@ -2082,5 +2238,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn variational_completion_does_not_bleed_foreground_across_low_contrast_occlusion() {
+        let (w, h) = (48_u32, 32_u32);
+        // Low-contrast step: foreground = 126, background = 120 (ΔI = 6 < edge_sigma = 10).
+        let mut guide = vec![120_u8; (w * h) as usize];
+        let mut raw_disp = vec![f32::NAN; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) as usize;
+                if x < 18 {
+                    guide[idx] = 126;
+                    raw_disp[idx] = 20.0;
+                } else if x < 28 {
+                    guide[idx] = 120;
+                    raw_disp[idx] = f32::NAN;
+                } else {
+                    guide[idx] = 120;
+                    raw_disp[idx] = 4.0;
+                }
+            }
+        }
+        let img = GrayImage::from_raw(w, h, guide).unwrap();
+        let res = complete_disparity_variational(&raw_disp, &img, VariationalFillConfig::default());
+        let mut max_err = 0.0_f32;
+        for y in 4..(h - 4) {
+            for x in 18..28 {
+                let idx = (y * w + x) as usize;
+                assert!(res.filled_mask[idx]);
+                max_err = max_err.max((res.disparity[idx] - 4.0).abs());
+            }
+        }
+        assert!(
+            max_err < 0.5,
+            "foreground bled across low-contrast occlusion gap: max_err={max_err:.3}"
+        );
     }
 }

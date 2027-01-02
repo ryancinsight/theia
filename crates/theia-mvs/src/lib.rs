@@ -15,6 +15,7 @@ pub mod depth_filter;
 pub mod gpu;
 pub mod patchmatch;
 pub mod patchmatch_pyramid;
+pub mod patchmatch_stereo;
 pub mod sgm;
 pub mod sparse_tsdf;
 pub mod texturing;
@@ -42,6 +43,11 @@ pub use patchmatch_pyramid::{
     PyramidPatchMatchConfig, PyramidPatchMatchWorkspace, ScaledCamera, ScaledMask,
     patchmatch_mvs_pyramid, patchmatch_mvs_pyramid_with_workspace,
     upsample_patchmatch_plane_projected,
+};
+pub use patchmatch_stereo::{
+    PatchMatchStereoConfig, PatchMatchStereoResult, PatchMatchStereoWorkspace,
+    patchmatch_stereo_rectified, patchmatch_stereo_rectified_with_workspace,
+    patchmatch_stereo_seeded_with_workspace, patchmatch_stereo_sgm_refined,
 };
 pub use sgm::{
     SgmConfig, SgmEdgeMode, SgmSubpixelMode, SgmWorkspace, stereo_sgm, stereo_sgm_with_workspace,
