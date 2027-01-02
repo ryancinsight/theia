@@ -13,7 +13,10 @@ pub mod contours;
 pub mod enhance;
 pub mod filter;
 pub mod resize;
+pub mod segmentation;
 pub mod warp;
+
+pub use consus_raster::DecodeLimits;
 
 pub use capture::{
     OpticalExif, Photo, SensorDatabase, apply_orientation_rgb, encode_jpeg_gray, encode_png_rgb,
@@ -45,6 +48,10 @@ pub use resize::{
     AreaOr, BicubicKeys, ResampleKernel, gaussian_pyramid, resize, resize_area_gray,
     resize_area_rgb, resize_bicubic_rgb, resize_bilinear_rgb, resize_nearest_gray,
     resize_nearest_rgb, resize_triangle_gray, resize_triangle_rgb,
+};
+pub use segmentation::{
+    BackgroundMaskConfig, ForegroundMaskResult, ForegroundSpace, GraySpace, LabColorSpace,
+    estimate_foreground_mask, estimate_foreground_mask_gray, estimate_foreground_mask_rgb,
 };
 pub use warp::{
     AffineInv, CoordSource, HomographyInv, LookupMap, WarpSampler, init_undistort_rectify_map,
