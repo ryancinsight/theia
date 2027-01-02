@@ -101,6 +101,22 @@ $$\underbrace{(U_\lambda - B W_\lambda^{-1} B^\top)}_{S}\,\Delta c = g_c - B W_\
     halting across intensity edges via $g_{pq} = \max(\exp(-|I_p - I_q|/\sigma), g_{\min})$,
     preserving raw observations bit-identically, and returning per-pixel geodesic
     edge-distance confidence in `(0, 1)`.
+  - **Sharp Background-Only Occlusion Completion (`complete_disparity_variational`):**
+    estimates local epipolar slopes $s_l, s_r$ across each gap span to distinguish
+    smooth slanted interior gaps (linearly interpolated, exact `< 1e-2 px` recovery)
+    from true depth jumps (`|(d_l + 0.5(s_l+s_r)\Delta x) - d_r| > 1.5` and `|d_l - d_r| > 1.5`),
+    disconnects foreground Dirichlet edges (`g_{pq} = 0` where `d_q > d_{\text{bg}} + 1.5`)
+    and applies `bg_cap`-gated bilateral weighted median strictly on `filled_mask`
+    pixels (leaving raw valid observations bit-identical). On all 7/7 Middlebury scenes,
+    this cuts 100%-fill `bad-2` by `15%–29%` (`Art 20.72% → 14.71%`, `Cones 8.75% → 6.22%`,
+    `Teddy 10.47% → 8.41%`, `Bowling1 10.51% → 8.59%`).
+  - **SGM-Seeded Slanted-Plane PatchMatch Stereo (`theia_mvs::patchmatch_stereo`):**
+    models continuous per-pixel disparity planes $d(x+\Delta x, y+\Delta y) = d + a\Delta x + b\Delta y$
+    with adaptive support weights ($\alpha = 0.85$ gradient + intensity), 8-arm multi-range
+    propagation (`±1..±23 px`), exact inverse cross-view tilt conversion
+    ($a_L = a_R / (1 + a_R)$, $a_R = a_L / (1 - a_L)$), and plane-projected bilateral
+    weighted median filtering. Best on textured/slanted scenes (`Cones EPE 0.307 → 0.256`,
+    `Teddy 0.346 → 0.312`, `Art 0.729 → 0.656`).
 - **2-Pass Geometric-Consistency Slanted-Plane PatchMatch MVS (`theia_mvs::patchmatch`, `theia_mvs::gpu`):**
   propagates 3-D plane hypotheses $(z, n)$ via exact plane-induced homography
   $H = R_{\text{rel}} + (t_{\text{rel}} n^\top) / d_{\text{plane}}$, bilateral
