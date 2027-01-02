@@ -11,11 +11,13 @@
 
 pub mod adaptive_stereo;
 pub mod depth_filter;
+pub mod eval;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod patchmatch;
 pub mod patchmatch_pyramid;
 pub mod patchmatch_stereo;
+pub mod poisson;
 pub mod sgm;
 pub mod sparse_tsdf;
 pub mod texturing;
@@ -30,7 +32,12 @@ pub use adaptive_stereo::{
 };
 
 pub use depth_filter::{
-    DepthFilterConfig, DepthView, filter_depth_maps, prune_isolated_depth_speckles,
+    DepthFilterConfig, DepthView, SilhouetteCarveConfig, carve_depth_maps_by_masks,
+    filter_depth_maps, prune_isolated_depth_speckles,
+};
+pub use eval::{
+    MvsEvalReport, ThresholdScore, ZBufferVisibilityConfig, filter_visible_gt_zbuffer,
+    summarize_distances,
 };
 #[cfg(feature = "gpu")]
 pub use gpu::{GpuCameraParams, GpuMvsContext, GpuProjectableCamera, patchmatch_mvs_gpu_or_cpu};
@@ -42,12 +49,18 @@ pub use patchmatch::{
 pub use patchmatch_pyramid::{
     PyramidPatchMatchConfig, PyramidPatchMatchWorkspace, ScaledCamera, ScaledMask,
     patchmatch_mvs_pyramid, patchmatch_mvs_pyramid_geometric_batch,
-    patchmatch_mvs_pyramid_with_workspace, upsample_patchmatch_plane_projected,
+    patchmatch_mvs_pyramid_geometric_batch_masked, patchmatch_mvs_pyramid_with_workspace,
+    upsample_patchmatch_plane_projected,
 };
 pub use patchmatch_stereo::{
     PatchMatchStereoConfig, PatchMatchStereoResult, PatchMatchStereoWorkspace,
     patchmatch_stereo_rectified, patchmatch_stereo_rectified_with_workspace,
     patchmatch_stereo_seeded_with_workspace, patchmatch_stereo_sgm_refined,
+};
+pub use poisson::{
+    OrientedPoint, PointCloudCleanConfig, QuadraticBSplineSplat, ScreenedPoissonConfig,
+    ScreenedPoissonReport, SplatKernel, TrilinearSplat, clean_oriented_points,
+    extract_oriented_points, reconstruct_screened_poisson, reconstruct_screened_poisson_with,
 };
 pub use sgm::{
     SgmConfig, SgmEdgeMode, SgmSubpixelMode, SgmWorkspace, stereo_sgm, stereo_sgm_with_workspace,

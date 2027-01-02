@@ -2,7 +2,7 @@
 //! parallelized with `moirai`.
 
 use leto::{Point2, Vector3};
-use theia_core::{CameraModel, CameraPose};
+use theia_core::{CameraModel, CameraPose, MaskPredicate};
 
 /// Configuration for multi-view geometric depth consistency filtering ([`filter_depth_maps`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -239,6 +239,128 @@ pub fn filter_depth_maps<C: CameraModel<f64> + Sync>(
     })
 }
 
+/// Configuration for multi-view 3-D silhouette carving ([`carve_depth_maps_by_masks`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SilhouetteCarveConfig {
+    /// Minimum number of neighbor views in which a back-projected 3-D point must fall inside the
+    /// image frustum before silhouette carving can reject it.
+    pub min_visible_views: usize,
+    /// Minimum fraction of visible neighbor views whose mask must classify the projected point as
+    /// foreground (`0.0..=1.0`).
+    pub min_fg_fraction: f64,
+}
+
+impl Default for SilhouetteCarveConfig {
+    fn default() -> Self {
+        Self {
+            min_visible_views: 2,
+            min_fg_fraction: 0.75,
+        }
+    }
+}
+
+/// Carve depth maps by multi-view 3-D silhouette consistency across per-view foreground masks.
+///
+/// Parallelized over views via `moirai`. For each valid depth pixel `(x, y)` in view `vi`:
+/// - Rejects the pixel (`f32::NAN`) if `masks[vi]` marks `(x, y)` as background.
+/// - Back-projects `(x, y, d)` to world coordinates `p_world` and projects into every other view
+///   `vj != vi`, counting `visible` neighbor views (in front `p_src.z > 1e-6` and inside
+///   `[0, sw) × [0, sh)`) and `fg_hits` where `masks[vj]` returns `true`.
+/// - Rejects the pixel (`f32::NAN`) if `visible >= cfg.min_visible_views` and
+///   `(fg_hits as f64 / visible as f64) < cfg.min_fg_fraction`.
+///
+/// Returns an empty `Vec` if `views` is empty or `masks.len() != views.len()`.
+#[must_use]
+pub fn carve_depth_maps_by_masks<C: CameraModel<f64> + Sync, M: MaskPredicate<f64> + Sync>(
+    views: &[DepthView<'_, C>],
+    masks: &[M],
+    cfg: SilhouetteCarveConfig,
+) -> Vec<Vec<f32>> {
+    if views.is_empty() || masks.len() != views.len() {
+        return Vec::new();
+    }
+    let min_fg = cfg.min_fg_fraction.clamp(0.0, 1.0);
+
+    moirai::map_collect_index_with::<moirai::Parallel, _, _>(views.len(), |vi| {
+        let rv = &views[vi];
+        let rw = rv.width as usize;
+        let rh = rv.height as usize;
+        let n_pix = rw.saturating_mul(rh);
+        let mut out = vec![f32::NAN; n_pix];
+        if rw == 0 || rh == 0 || rv.depth.len() < n_pix {
+            return out;
+        }
+        let rw_f = rw as f64;
+        let rh_f = rh as f64;
+        let inv_r_ref = rv.pose.r.transpose();
+        let ref_mask = &masks[vi];
+
+        for y in 0..rh {
+            let yf = y as f64;
+            let row_off = y * rw;
+            for x in 0..rw {
+                let d_ref = rv.depth[row_off + x];
+                if !d_ref.is_finite() || d_ref <= 0.0 {
+                    continue;
+                }
+                let xf = x as f64;
+                if !ref_mask.contains(xf, yf, rw_f, rh_f) {
+                    continue;
+                }
+                let Some(ray_ref) = rv.cam.unproject(Point2::new(xf, yf)) else {
+                    continue;
+                };
+                if !ray_ref.z.is_finite() || ray_ref.z <= 1e-6 {
+                    continue;
+                }
+                let p_ref = ray_ref * (f64::from(d_ref) / ray_ref.z);
+                let p_world = inv_r_ref * (p_ref - rv.pose.t);
+
+                let mut visible = 0usize;
+                let mut fg_hits = 0usize;
+                for (vj, sv) in views.iter().enumerate() {
+                    if vj == vi {
+                        continue;
+                    }
+                    let sw = sv.width as usize;
+                    let sh = sv.height as usize;
+                    if sw == 0 || sh == 0 {
+                        continue;
+                    }
+                    let p_src = sv.pose.transform_point(p_world);
+                    if !p_src.z.is_finite() || p_src.z <= 1e-6 {
+                        continue;
+                    }
+                    let Some(uv_s) = sv.cam.project(p_src) else {
+                        continue;
+                    };
+                    let sw_f = sw as f64;
+                    let sh_f = sh as f64;
+                    if !uv_s.x.is_finite()
+                        || !uv_s.y.is_finite()
+                        || uv_s.x < 0.0
+                        || uv_s.y < 0.0
+                        || uv_s.x >= sw_f
+                        || uv_s.y >= sh_f
+                    {
+                        continue;
+                    }
+                    visible += 1;
+                    if masks[vj].contains(uv_s.x, uv_s.y, sw_f, sh_f) {
+                        fg_hits += 1;
+                    }
+                }
+
+                if visible >= cfg.min_visible_views && (fg_hits as f64 / visible as f64) < min_fg {
+                    continue;
+                }
+                out[row_off + x] = d_ref;
+            }
+        }
+        out
+    })
+}
+
 /// Remove isolated floating depth pixels in a single parallel pass by requiring at least
 /// `min_neighbors` (in the 8-neighborhood) to be finite, positive, and within `max_rel_diff`
 /// relative depth of the center pixel.
@@ -390,6 +512,121 @@ mod tests {
         assert!(
             (kept_true as f64 / total_true as f64) > 0.95,
             "true surface kept={kept_true}/{total_true}"
+        );
+    }
+
+    struct CircleMask {
+        cx: f64,
+        cy: f64,
+        r: f64,
+    }
+
+    impl MaskPredicate<f64> for CircleMask {
+        fn contains(&self, x: f64, y: f64, _w: f64, _h: f64) -> bool {
+            let dx = x - self.cx;
+            let dy = y - self.cy;
+            dx * dx + dy * dy <= self.r * self.r
+        }
+    }
+
+    #[test]
+    fn silhouette_carving_rejects_floater_and_preserves_foreground() {
+        let cam = Pinhole::try_new(100.0, 100.0, 32.0, 32.0).unwrap();
+        let (w, h) = (64u32, 64u32);
+        let p_true = Vector3::<f64>::new(0.0, 0.0, 4.0);
+        let p_floater = Vector3::<f64>::new(0.0, 0.0, 2.0);
+        let r_left = so3_exp(Vector3::new(0.0, 0.33, 0.0));
+        let r_right = so3_exp(Vector3::new(0.0, -0.33, 0.0));
+        let c_left = Vector3::new(1.4, 0.0, 0.0);
+        let c_right = Vector3::new(-1.4, 0.0, 0.0);
+        let poses = [
+            CameraPose::identity(),
+            CameraPose::new(r_left, -(r_left * c_left)),
+            CameraPose::new(r_right, -(r_right * c_right)),
+        ];
+
+        // Because the side cameras sit at X = ±1.4 looking at p_true, the floater at z = 2.0
+        // projects far off-center into background while p_true stays inside every camera's mask.
+        let uv_f0 = cam.project(p_floater).unwrap();
+        let floater_px = (uv_f0.x.round() as usize, uv_f0.y.round() as usize);
+
+        // Compute per-view masks centered on the true foreground point with tight radius.
+        let masks: Vec<CircleMask> = poses
+            .iter()
+            .map(|pose| {
+                let uv_t = cam.project(pose.transform_point(p_true)).unwrap();
+                CircleMask {
+                    cx: uv_t.x,
+                    cy: uv_t.y,
+                    r: 8.0,
+                }
+            })
+            .collect();
+
+        // Sanity check: floater is inside view 0's mask, but outside views 1 & 2 masks.
+        assert!(masks[0].contains(floater_px.0 as f64, floater_px.1 as f64, 64.0, 64.0));
+        for (vi, pose) in poses.iter().enumerate().skip(1) {
+            let uv_f = cam.project(pose.transform_point(p_floater)).unwrap();
+            assert!(
+                uv_f.x >= 0.0 && uv_f.x < 64.0 && uv_f.y >= 0.0 && uv_f.y < 64.0,
+                "floater must be visible inside view {vi}"
+            );
+            assert!(
+                !masks[vi].contains(uv_f.x, uv_f.y, 64.0, 64.0),
+                "floater should fall in background mask of view {vi}"
+            );
+        }
+
+        let mut depths = vec![vec![f32::NAN; (w * h) as usize]; 3];
+        // Put the floater at (32, 32) in view 0, and true foreground pixels around it.
+        let p_true_left = Vector3::new(0.2, 0.0, 4.0);
+        let p_true_right = Vector3::new(-0.2, 0.0, 4.0);
+        let uv_l = cam.project(p_true_left).unwrap();
+        let uv_r = cam.project(p_true_right).unwrap();
+        let left_px = (uv_l.x.round() as usize, uv_l.y.round() as usize);
+        let right_px = (uv_r.x.round() as usize, uv_r.y.round() as usize);
+
+        depths[0][floater_px.1 * w as usize + floater_px.0] = p_floater.z as f32;
+        depths[0][left_px.1 * w as usize + left_px.0] = p_true_left.z as f32;
+        depths[0][right_px.1 * w as usize + right_px.0] = p_true_right.z as f32;
+        // Also place a background pixel outside view 0's own mask.
+        depths[0][5 * w as usize + 5] = 4.0;
+
+        let views: Vec<DepthView<'_, Pinhole<f64>>> = poses
+            .iter()
+            .zip(&depths)
+            .map(|(&pose, d)| DepthView {
+                cam: &cam,
+                pose,
+                width: w,
+                height: h,
+                depth: d.as_slice(),
+                normals: None,
+            })
+            .collect();
+
+        assert!(
+            carve_depth_maps_by_masks(&views, &masks[..2], SilhouetteCarveConfig::default())
+                .is_empty()
+        );
+
+        let carved = carve_depth_maps_by_masks(&views, &masks, SilhouetteCarveConfig::default());
+        assert_eq!(carved.len(), 3);
+        assert!(
+            carved[0][floater_px.1 * w as usize + floater_px.0].is_nan(),
+            "3-D floater should be carved away by neighbor background masks"
+        );
+        assert!(
+            carved[0][5 * w as usize + 5].is_nan(),
+            "pixel outside own mask should be rejected"
+        );
+        assert!(
+            carved[0][left_px.1 * w as usize + left_px.0].is_finite(),
+            "true foreground left point should survive carving"
+        );
+        assert!(
+            carved[0][right_px.1 * w as usize + right_px.0].is_finite(),
+            "true foreground right point should survive carving"
         );
     }
 }

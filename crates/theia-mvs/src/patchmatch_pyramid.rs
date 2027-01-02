@@ -644,11 +644,15 @@ fn apply_depth_filter_to_batch<C: CameraModel<f64> + Sync>(
     }
 }
 
-fn run_coarse_gc_verified_batch<C: CameraModel<f64> + Sync, M: MaskPredicate<f64> + Sync>(
+fn run_coarse_gc_verified_batch_with<
+    'a,
+    C: CameraModel<f64> + Sync,
+    M: MaskPredicate<f64> + Sync + 'a,
+>(
     cam: &C,
     views: &[SourceView<'_>],
     neighbors: &[Vec<usize>],
-    mask: &M,
+    mask_at: impl Fn(usize) -> &'a M,
     cfg: PyramidPatchMatchConfig,
     gc_cfg: GeometricConsistencyConfig,
     filter_cfg: DepthFilterConfig,
@@ -659,12 +663,12 @@ fn run_coarse_gc_verified_batch<C: CameraModel<f64> + Sync, M: MaskPredicate<f64
     let cw = coarse_imgs[0].width();
     let ch = coarse_imgs[0].height();
     let c_cam = ScaledCamera::from_dims(*cam, full_w, full_h, cw, ch);
-    let c_mask = ScaledMask::from_dims(mask, full_w, full_h, cw, ch);
     let mut pm_ws = PatchMatchWorkspace::new();
 
     let n = views.len();
     let mut p1: Vec<PatchMatchResult> = Vec::with_capacity(n);
     for i in 0..n {
+        let c_mask = ScaledMask::from_dims(mask_at(i), full_w, full_h, cw, ch);
         let srcs: Vec<SourceView<'_>> = neighbors[i]
             .iter()
             .filter(|&&s| s < n)
@@ -699,6 +703,7 @@ fn run_coarse_gc_verified_batch<C: CameraModel<f64> + Sync, M: MaskPredicate<f64
 
     let mut p2: Vec<PatchMatchResult> = Vec::with_capacity(n);
     for i in 0..n {
+        let c_mask = ScaledMask::from_dims(mask_at(i), full_w, full_h, cw, ch);
         let gsrcs: Vec<GeometricSourceView<'_>> = neighbors[i]
             .iter()
             .filter(|&&s| s < n)
@@ -738,22 +743,15 @@ fn run_coarse_gc_verified_batch<C: CameraModel<f64> + Sync, M: MaskPredicate<f64
     (p2, c_cam)
 }
 
-/// True 2-pass multi-scale geometric-consistency Pyramid `PatchMatch` MVS batch pipeline.
-///
-/// Runs Pass-1 photometric + Pass-2 GC + multi-view [`filter_depth_maps`] across all views at `1/2×`
-/// scale first so dark/noisy backdrop matches are geometrically eliminated while wide coarse
-/// patches capture smooth foreground surfaces. Then upsamples the **verified** coarse planes via
-/// [`upsample_patchmatch_plane_projected`] to seed full-resolution Pass-1 + Pass-2 GC, safely
-/// inheriting verified coarse planes into remaining smooth full-resolution interior gaps.
-#[must_use]
-pub fn patchmatch_mvs_pyramid_geometric_batch<
+fn patchmatch_mvs_pyramid_geometric_batch_with<
+    'a,
     C: CameraModel<f64> + Sync,
-    M: MaskPredicate<f64> + Sync,
+    M: MaskPredicate<f64> + Sync + 'a,
 >(
     cam: &C,
     views: &[SourceView<'_>],
     neighbors: &[Vec<usize>],
-    mask: &M,
+    mask_at: impl Fn(usize) -> &'a M,
     cfg: PyramidPatchMatchConfig,
     gc_cfg: GeometricConsistencyConfig,
     filter_cfg: DepthFilterConfig,
@@ -765,13 +763,14 @@ pub fn patchmatch_mvs_pyramid_geometric_batch<
     let full_w = views[0].image.width();
     let full_h = views[0].image.height();
     let (coarse_verified, c_cam) =
-        run_coarse_gc_verified_batch(cam, views, neighbors, mask, cfg, gc_cfg, filter_cfg);
+        run_coarse_gc_verified_batch_with(cam, views, neighbors, &mask_at, cfg, gc_cfg, filter_cfg);
 
     let mut pm_ws = PatchMatchWorkspace::new();
     let mut upsampled_list: Vec<PatchMatchResult> = Vec::with_capacity(n);
     let mut fine_p1: Vec<PatchMatchResult> = Vec::with_capacity(n);
 
     for (i, cv) in coarse_verified.iter().enumerate() {
+        let m_i = mask_at(i);
         let up = upsample_patchmatch_plane_projected(
             cv,
             &c_cam,
@@ -794,19 +793,20 @@ pub fn patchmatch_mvs_pyramid_geometric_batch<
             cam,
             views[i],
             &srcs,
-            mask,
+            m_i,
             f_cfg,
             Some(&up),
             &mut pm_ws,
         );
         // Safe fill strictly from geometrically-verified coarse planes (backdrop noise already removed).
-        merge_coarse_fallback(&mut p1, &up, mask, cfg.base.min_zncc);
+        merge_coarse_fallback(&mut p1, &up, m_i, cfg.base.min_zncc);
         upsampled_list.push(up);
         fine_p1.push(p1);
     }
 
     let mut fine_p2: Vec<PatchMatchResult> = Vec::with_capacity(n);
     for i in 0..n {
+        let m_i = mask_at(i);
         let gsrcs: Vec<GeometricSourceView<'_>> = neighbors[i]
             .iter()
             .filter(|&&s| s < n)
@@ -828,14 +828,78 @@ pub fn patchmatch_mvs_pyramid_geometric_batch<
                 init: Some(&fine_p1[i]),
                 config: gc_cfg,
             },
-            mask,
+            m_i,
             f_cfg,
             &mut pm_ws,
         );
-        merge_coarse_fallback(&mut p2, &upsampled_list[i], mask, cfg.base.min_zncc);
+        merge_coarse_fallback(&mut p2, &upsampled_list[i], m_i, cfg.base.min_zncc);
         fine_p2.push(p2);
     }
     fine_p2
+}
+
+/// True 2-pass multi-scale geometric-consistency Pyramid `PatchMatch` MVS batch pipeline.
+///
+/// Runs Pass-1 photometric + Pass-2 GC + multi-view [`filter_depth_maps`] across all views at `1/2×`
+/// scale first so dark/noisy backdrop matches are geometrically eliminated while wide coarse
+/// patches capture smooth foreground surfaces. Then upsamples the **verified** coarse planes via
+/// [`upsample_patchmatch_plane_projected`] to seed full-resolution Pass-1 + Pass-2 GC, safely
+/// inheriting verified coarse planes into remaining smooth full-resolution interior gaps.
+#[must_use]
+pub fn patchmatch_mvs_pyramid_geometric_batch<
+    C: CameraModel<f64> + Sync,
+    M: MaskPredicate<f64> + Sync,
+>(
+    cam: &C,
+    views: &[SourceView<'_>],
+    neighbors: &[Vec<usize>],
+    mask: &M,
+    cfg: PyramidPatchMatchConfig,
+    gc_cfg: GeometricConsistencyConfig,
+    filter_cfg: DepthFilterConfig,
+) -> Vec<PatchMatchResult> {
+    patchmatch_mvs_pyramid_geometric_batch_with(
+        cam,
+        views,
+        neighbors,
+        |_| mask,
+        cfg,
+        gc_cfg,
+        filter_cfg,
+    )
+}
+
+/// Per-view masked variant of [`patchmatch_mvs_pyramid_geometric_batch`].
+///
+/// Applies `&masks[vi]` to view `vi` during both Pass-1 photometric and Pass-2 geometric
+/// consistency `PatchMatch` at coarse and fine scales, avoiding background work and depth bleed
+/// across object silhouettes. Returns an empty `Vec` if `views` is empty or `neighbors.len() !=
+/// views.len()` or `masks.len() != views.len()`.
+#[must_use]
+pub fn patchmatch_mvs_pyramid_geometric_batch_masked<
+    C: CameraModel<f64> + Sync,
+    M: MaskPredicate<f64> + Sync,
+>(
+    cam: &C,
+    views: &[SourceView<'_>],
+    neighbors: &[Vec<usize>],
+    masks: &[M],
+    cfg: PyramidPatchMatchConfig,
+    gc_cfg: GeometricConsistencyConfig,
+    filter_cfg: DepthFilterConfig,
+) -> Vec<PatchMatchResult> {
+    if views.is_empty() || neighbors.len() != views.len() || masks.len() != views.len() {
+        return Vec::new();
+    }
+    patchmatch_mvs_pyramid_geometric_batch_with(
+        cam,
+        views,
+        neighbors,
+        |i| &masks[i],
+        cfg,
+        gc_cfg,
+        filter_cfg,
+    )
 }
 
 #[cfg(test)]
@@ -1147,6 +1211,130 @@ mod tests {
             mean_rel < 0.015,
             "multiscale GC depth rel err too high: {:.3}%",
             mean_rel * 100.0
+        );
+    }
+
+    struct RectMask {
+        x0: f64,
+        x1: f64,
+        y0: f64,
+        y1: f64,
+    }
+
+    impl MaskPredicate<f64> for RectMask {
+        fn contains(&self, x: f64, y: f64, _w: f64, _h: f64) -> bool {
+            x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn multiscale_gc_pyramid_masked_uses_per_view_masks() {
+        let (w, h) = (64_u32, 48_u32);
+        let cam = Pinhole::try_new(95.0, 95.0, 31.5, 23.5).unwrap();
+        let poses = [
+            CameraPose::new(
+                so3_exp(Vector3::new(0.0, 0.06, 0.0)),
+                Vector3::new(0.18, 0.0, 0.02),
+            ),
+            CameraPose::identity(),
+            CameraPose::new(
+                so3_exp(Vector3::new(0.0, -0.06, 0.0)),
+                Vector3::new(-0.18, 0.0, 0.02),
+            ),
+        ];
+        let gt_normal = Vector3::new(0.15, -0.1, -0.98).normalize();
+        let d_plane = gt_normal.dot(Vector3::new(0.0, 0.0, 2.4));
+        let imgs: Vec<GrayImage> = poses
+            .iter()
+            .map(|p| render_slanted_plane(&cam, p, w, h, gt_normal, d_plane))
+            .collect();
+        let views: Vec<SourceView<'_>> = imgs
+            .iter()
+            .zip(&poses)
+            .map(|(image, &pose)| SourceView { image, pose })
+            .collect();
+        let neighbors = vec![vec![1, 2], vec![0, 2], vec![0, 1]];
+        let masks = [
+            RectMask {
+                x0: 10.0,
+                x1: 54.0,
+                y0: 8.0,
+                y1: 40.0,
+            },
+            RectMask {
+                x0: 18.0,
+                x1: 46.0,
+                y0: 10.0,
+                y1: 38.0,
+            },
+            RectMask {
+                x0: 10.0,
+                x1: 54.0,
+                y0: 8.0,
+                y1: 40.0,
+            },
+        ];
+        let cfg = PyramidPatchMatchConfig {
+            base: PatchMatchConfig {
+                min_depth: 1.5,
+                max_depth: 3.8,
+                min_zncc: 0.55,
+                ..PatchMatchConfig::wide_slanted()
+            },
+            levels: 2,
+            coarse_iterations: 3,
+            fine_iterations: 2,
+            coarse_min_patch_std: 1.2,
+            coarse_fallback_zncc: None,
+        };
+
+        // Mismatched mask count returns empty cleanly.
+        assert!(
+            patchmatch_mvs_pyramid_geometric_batch_masked(
+                &cam,
+                &views,
+                &neighbors,
+                &masks[..2],
+                cfg,
+                GeometricConsistencyConfig::default(),
+                DepthFilterConfig::default(),
+            )
+            .is_empty()
+        );
+
+        let out = patchmatch_mvs_pyramid_geometric_batch_masked(
+            &cam,
+            &views,
+            &neighbors,
+            &masks,
+            cfg,
+            GeometricConsistencyConfig::default(),
+            DepthFilterConfig {
+                min_consistent_views: 2,
+                ..DepthFilterConfig::default()
+            },
+        );
+        assert_eq!(out.len(), 3);
+        let mut inside_valid = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let d = out[1].depth[(y * w + x) as usize];
+                if masks[1].contains(f64::from(x), f64::from(y), f64::from(w), f64::from(h)) {
+                    if d.is_finite() {
+                        inside_valid += 1;
+                    }
+                } else {
+                    assert!(
+                        !d.is_finite(),
+                        "masked-out pixel ({x}, {y}) in view 1 produced depth {d}"
+                    );
+                }
+            }
+        }
+        assert!(
+            inside_valid > 300,
+            "expected substantial valid depth inside mask, got {inside_valid}"
         );
     }
 }
