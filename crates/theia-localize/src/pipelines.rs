@@ -4,7 +4,10 @@ use crate::icp::icp_point_to_point_with_inliers;
 use crate::surface::SurfacePoint;
 use aequitas::systems::si::{quantities::Length, units::Degree, units::Millimeter};
 use leto::{Point2, Vector3};
-use theia_calib::{UnitRay, intersect_rays, kabsch_rigid};
+use theia_calib::{
+    BearingObservation, CombinatorialConfig, CombinatorialPosterior3D, RangeAnchor, UnitRay,
+    intersect_rays, kabsch_rigid, triangulate_rays_posterior, trilaterate_posterior,
+};
 use theia_core::{CameraModel, CameraPose};
 
 /// Metric localization result with residual verification and explicit approval flag.
@@ -83,6 +86,47 @@ pub fn triangulate_person_landmark<C: CameraModel<f64>>(
     let (pt, inliers) =
         intersect_rays(&rays, angle, inlier_threshold.in_unit::<Millimeter>(), seed)?;
     Some((pt, inliers.len()))
+}
+
+/// Localize a 3-D point from range anchors `(position_mm, range, sigma)` returning the full
+/// multimodal combinatorial posterior density and per-anchor inlier probabilities.
+#[must_use]
+pub fn localize_from_ranges_posterior(
+    anchors_mm: &[(Vector3<f64>, Length<f64>, Length<f64>)],
+    cfg: CombinatorialConfig,
+) -> Option<CombinatorialPosterior3D> {
+    let obs: Vec<RangeAnchor> = anchors_mm
+        .iter()
+        .map(|&(position, range, sigma)| RangeAnchor {
+            position,
+            range: range.in_unit::<Millimeter>(),
+            sigma: sigma.in_unit::<Millimeter>(),
+        })
+        .collect();
+    trilaterate_posterior(&obs, cfg)
+}
+
+/// Triangulate a 3-D person landmark across multiple views returning the full multimodal
+/// combinatorial posterior density, uncertainty covariance, and per-view inlier probabilities.
+#[must_use]
+pub fn triangulate_person_landmark_posterior<C: CameraModel<f64>>(
+    cam: &C,
+    observations: &[(CameraPose, [f64; 2])],
+    angular_sigma_rad: f64,
+    cfg: CombinatorialConfig,
+) -> Option<CombinatorialPosterior3D> {
+    let obs: Vec<BearingObservation> = observations
+        .iter()
+        .filter_map(|(pose, uv)| {
+            let dir_cam = cam.unproject(Point2::new(uv[0], uv[1]))?;
+            let ray = UnitRay::try_new(pose.center(), pose.ray_to_world(dir_cam))?;
+            Some(BearingObservation {
+                ray,
+                angular_sigma_rad,
+            })
+        })
+        .collect();
+    triangulate_rays_posterior(&obs, cfg)
 }
 
 /// Simple temporal background luminance accumulator for subject foreground separation.
@@ -170,5 +214,71 @@ mod tests {
         bg.update(&[100, 100, 100, 100]);
         let mask = bg.foreground_mask(&[100, 200, 102, 10], 20.0);
         assert_eq!(mask, vec![0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn posterior_pipeline_wrappers_reject_injected_outliers() {
+        use theia_core::{Pinhole, so3_exp};
+
+        let gt = Vector3::new(15.0, -25.0, 240.0);
+        let anchor_pos = [
+            Vector3::new(-300.0, -250.0, 0.0),
+            Vector3::new(320.0, -240.0, 60.0),
+            Vector3::new(310.0, 260.0, -40.0),
+            Vector3::new(-290.0, 270.0, 110.0),
+            Vector3::new(0.0, -320.0, 420.0),
+            Vector3::new(340.0, 20.0, 390.0),
+        ];
+        let ranges: Vec<_> = anchor_pos
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let bias = if i == 5 { 180.0 } else { 0.0 };
+                (
+                    p,
+                    Length::from_unit::<Millimeter>((gt - p).norm() + bias),
+                    Length::from_unit::<Millimeter>(1.5),
+                )
+            })
+            .collect();
+        let rp = localize_from_ranges_posterior(&ranges, CombinatorialConfig::default()).unwrap();
+        assert!((rp.map_estimate - gt).norm() < 1.0);
+        assert!(rp.observation_inlier_probs[5] < 0.1);
+        assert!(rp.observation_inlier_probs[..5].iter().all(|&p| p > 0.9));
+
+        let cam = Pinhole::try_new(800.0, 800.0, 320.0, 240.0).unwrap();
+        let poses: Vec<CameraPose> = (0..6)
+            .map(|i| {
+                let th = -0.6 + 0.24 * f64::from(i);
+                let center = Vector3::new(
+                    220.0 * th.sin(),
+                    20.0 * (f64::from(i) - 2.5),
+                    220.0 * (1.0 - th.cos()),
+                );
+                let r = so3_exp(Vector3::new(0.0, -th * 0.6, 0.0));
+                CameraPose::new(r, -(r * center))
+            })
+            .collect();
+        let obs: Vec<_> = poses
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let uv = cam.project(p.transform_point(gt)).unwrap();
+                if i == 4 {
+                    (p, [uv.x + 55.0, uv.y - 40.0])
+                } else {
+                    (p, [uv.x, uv.y])
+                }
+            })
+            .collect();
+        let lp = triangulate_person_landmark_posterior(
+            &cam,
+            &obs,
+            0.002,
+            CombinatorialConfig::default(),
+        )
+        .unwrap();
+        assert!((lp.map_estimate - gt).norm() < 1.0);
+        assert!(lp.observation_inlier_probs[4] < 0.1);
     }
 }

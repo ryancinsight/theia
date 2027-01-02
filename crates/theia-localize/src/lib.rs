@@ -23,7 +23,8 @@ pub use icp::{
 };
 pub use pipelines::{
     LocalizationReport, TemporalBackgroundModel, localize_device_from_cad,
-    localize_device_from_dots, triangulate_person_landmark,
+    localize_device_from_dots, localize_from_ranges_posterior, triangulate_person_landmark,
+    triangulate_person_landmark_posterior,
 };
 pub use support::{SupportPlane, fit_support_plane};
 pub use surface::{
