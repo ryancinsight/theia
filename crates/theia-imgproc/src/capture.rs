@@ -8,7 +8,7 @@
 
 use aequitas::systems::si::{quantities::Length, units::Millimeter};
 use consus_raster::exif::{Coord, Extent, Orientation};
-use consus_raster::{DecodeLimits, PixelFormat, jpeg, png};
+use consus_raster::{DecodeErrorKind, DecodeLimits, PixelFormat, jpeg, png};
 use std::collections::BTreeMap;
 use std::path::Path;
 use theia_core::{GrayImage, Result, RgbImage, TheiaError};
@@ -20,7 +20,7 @@ const JPEG_LIMITS: DecodeLimits = DecodeLimits {
     max_encoded_bytes: MAX_ENCODED_BYTES,
     max_dimension: 16_384,
     max_pixels: 64_000_000,
-    max_working_bytes: 256 * 1024 * 1024,
+    max_working_bytes: 1_536 * 1024 * 1024,
 };
 
 /// Optical camera metadata extracted from bounded EXIF IFD0 + `ExifIFD` traversal.
@@ -83,6 +83,8 @@ const COMMON_SENSOR_WIDTHS_MM: &[(&str, f64)] = &[
     ("OnePlus 13", 9.8),
     ("OnePlus 12", 9.8),
     // Mirrorless / DSLR (Sony, Canon, Nikon, Fujifilm, Panasonic, OM/Olympus, Leica)
+    ("ILCE-7R", 35.9),
+    ("ILCE-7M", 35.6),
     ("ILCE-7", 35.6),
     ("ILCE-6", 23.5),
     ("ILCE-1", 35.9),
@@ -96,6 +98,9 @@ const COMMON_SENSOR_WIDTHS_MM: &[(&str, f64)] = &[
     ("Canon EOS R", 36.0),
     ("Canon EOS 5D", 36.0),
     ("Canon EOS 6D", 35.8),
+    ("NIKON D3X", 35.9),
+    ("NIKON D850", 35.9),
+    ("NIKON D810", 35.9),
     ("NIKON Z 50", 23.5),
     ("NIKON Z 9", 35.9),
     ("NIKON Z 8", 35.9),
@@ -198,16 +203,40 @@ pub struct Photo {
 }
 
 impl Photo {
-    /// Decode a JPEG byte slice, apply EXIF orientation, and optionally downscale to `max_width`.
+    /// Decode a JPEG byte slice with default limits, apply EXIF orientation, and optionally
+    /// downscale to `max_width`.
     ///
     /// # Errors
-    /// Returns [`TheiaError::Numerical`] on decode failure or invalid dimensions.
+    /// Returns [`TheiaError::Numerical`] on decode failure, limit violation, or invalid dimensions.
     pub fn decode_jpeg(bytes: &[u8], max_width: Option<u32>) -> Result<Self> {
+        Self::decode_jpeg_with_limits(bytes, max_width, JPEG_LIMITS)
+    }
+
+    /// Decode a JPEG byte slice with caller-supplied [`DecodeLimits`], apply EXIF orientation,
+    /// and optionally downscale to `max_width`.
+    ///
+    /// # Errors
+    /// Returns [`TheiaError::Numerical`] on decode failure, limit violation, or invalid dimensions.
+    pub fn decode_jpeg_with_limits(
+        bytes: &[u8],
+        max_width: Option<u32>,
+        limits: DecodeLimits,
+    ) -> Result<Self> {
         let exif = extract_exif_app1(bytes)
             .and_then(parse_optical_exif)
             .unwrap_or_default();
-        let (decoded, _optics) = jpeg::decode_camera_base(bytes, JPEG_LIMITS)
-            .map_err(|_| TheiaError::Numerical("JPEG decode failed"))?;
+        let (decoded, _optics) =
+            jpeg::decode_camera_base(bytes, limits).map_err(|err| match err.kind() {
+                DecodeErrorKind::TooLarge => TheiaError::Numerical("JPEG exceeds decode limits"),
+                DecodeErrorKind::Allocation => {
+                    TheiaError::Numerical("JPEG decode allocation refused")
+                }
+                DecodeErrorKind::Unsupported => {
+                    TheiaError::Numerical("unsupported JPEG encoding or metadata")
+                }
+                DecodeErrorKind::Malformed => TheiaError::Numerical("malformed JPEG bitstream"),
+                _ => TheiaError::Numerical("JPEG decode failed"),
+            })?;
         let w = decoded.width();
         let h = decoded.height();
         let orient = decoded.orientation();
@@ -481,5 +510,42 @@ mod tests {
         assert!((gfx.in_unit::<Millimeter>() - 43.8).abs() < 1e-9);
         let x15u = db.sensor_width("Xiaomi 15 Ultra").unwrap();
         assert!((x15u.in_unit::<Millimeter>() - 13.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn decode_jpeg_with_limits_reports_limit_exceeded() {
+        let pixels = GrayImage::from_raw(256, 192, vec![128u8; 256 * 192]).unwrap();
+        let encoded = encode_jpeg_gray(&pixels, 95).unwrap();
+        let tight = DecodeLimits {
+            max_working_bytes: 1024,
+            ..JPEG_LIMITS
+        };
+        let err = Photo::decode_jpeg_with_limits(&encoded, Some(128), tight).unwrap_err();
+        assert!(
+            err.to_string().contains("JPEG exceeds decode limits"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn full_frame_dslr_sensor_widths_lookup() {
+        let db = SensorDatabase::with_common_defaults();
+        for &(model, expected_mm) in &[
+            ("NIKON D3X", 35.9),
+            ("NIKON D850", 35.9),
+            ("NIKON D810", 35.9),
+            ("NIKON Z 7", 35.9),
+            ("Canon EOS 5D Mark IV", 36.0),
+            ("Canon EOS R5", 36.0),
+            ("ILCE-7RM5", 35.9),
+            ("ILCE-7M4", 35.6),
+        ] {
+            let w = db.sensor_width(model).unwrap();
+            assert!(
+                (w.in_unit::<Millimeter>() - expected_mm).abs() < 1e-9,
+                "model={model} got={} expected={expected_mm}",
+                w.in_unit::<Millimeter>()
+            );
+        }
     }
 }
