@@ -1,10 +1,11 @@
 //! Incremental Structure-from-Motion pipeline over `theia-calib` and `theia-sfm::ba`.
 
-use crate::ba::{BaObservation, BundleAdjuster, SchurSolver};
+use crate::ba::{BaObservation, BundleAdjuster, IntrinsicPrior, SchurSolver};
 use leto::{Point2, Vector2, Vector3};
 use theia_calib::{
-    Essential5PtSolver, Essential8PtSolver, find_homography_ransac, recover_pose_from_essential,
-    resect, triangulate_multiview, triangulate_two_view,
+    BearingObservation, CombinatorialConfig, Essential5PtSolver, Essential8PtSolver, UnitRay,
+    find_homography_ransac, recover_pose_from_essential, resect, triangulate_multiview,
+    triangulate_rays_posterior, triangulate_two_view,
 };
 use theia_core::{
     CameraModel, CameraPose, HuberLoss, Msac, RansacConfig, Result, TheiaError, run_ransac,
@@ -267,6 +268,14 @@ pub struct IncrementalSfmConfig {
     pub optimize_intrinsics: bool,
     /// When `optimize_intrinsics` is enabled, also optimize principal point `(cx, cy)`.
     pub optimize_principal_point: bool,
+    /// Relative 1-sigma Gaussian prior around initial focal length during intrinsic BA.
+    pub focal_prior_sigma_rel: f64,
+    /// Hard relative bounds `(min_rel, max_rel)` around initial focal length during intrinsic BA.
+    pub focal_bounds_rel: (f64, f64),
+    /// Defer intrinsic optimization until `registered_views >= min_views_for_intrinsics.min(num_views)`.
+    pub min_views_for_intrinsics: usize,
+    /// Fall back to combinatorial bearing-ray posterior triangulation when DLT fails on `>= 3` views.
+    pub use_posterior_triangulation_fallback: bool,
     /// Maximum Levenberg–Marquardt iterations per BA pass.
     pub max_ba_iters: usize,
     /// Deterministic PRNG seed (`tyche-core`).
@@ -283,6 +292,10 @@ impl Default for IncrementalSfmConfig {
             ba_interval: 2,
             optimize_intrinsics: true,
             optimize_principal_point: false,
+            focal_prior_sigma_rel: 0.35,
+            focal_bounds_rel: (0.5, 2.0),
+            min_views_for_intrinsics: 4,
+            use_posterior_triangulation_fallback: true,
             max_ba_iters: 20,
             seed: 0x5448_4549_4153_464D,
         }
@@ -331,6 +344,76 @@ fn has_min_parallax(
     false
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TriangulationParams {
+    max_reproj_px: f64,
+    min_parallax_deg: f64,
+    use_posterior_fallback: bool,
+    seed: u64,
+}
+
+#[derive(Default)]
+struct TrackScratch {
+    c_poses: Vec<CameraPose>,
+    n_rays: Vec<Vector2<f64>>,
+    uvs: Vec<[f64; 2]>,
+    dirs: Vec<Vector3<f64>>,
+    bearing_obs: Vec<BearingObservation>,
+}
+
+fn rescue_track_posterior<C: CameraModel<f64>>(
+    cam: &C,
+    params: TriangulationParams,
+    track_idx: usize,
+    scratch: &mut TrackScratch,
+) -> Option<Vector3<f64>> {
+    let min_cos = params.min_parallax_deg.to_radians().cos();
+    let min_sin = params.min_parallax_deg.to_radians().sin().clamp(1e-3, 0.05);
+    let (fx, fy) = cam.focal_lengths();
+    let f_avg = (0.5 * (fx + fy)).max(1.0);
+    let sigma_bearing_rad = (params.max_reproj_px / f_avg).clamp(1e-5, 0.1);
+    scratch.bearing_obs.clear();
+    for k in 0..scratch.c_poses.len() {
+        let dir_w = scratch.c_poses[k].ray_to_world(Vector3::new(
+            scratch.n_rays[k].x,
+            scratch.n_rays[k].y,
+            1.0,
+        ));
+        if let Some(ray) = UnitRay::try_new(scratch.c_poses[k].center(), dir_w) {
+            scratch.bearing_obs.push(BearingObservation {
+                ray,
+                angular_sigma_rad: sigma_bearing_rad,
+            });
+        }
+    }
+    if scratch.bearing_obs.len() < 3 {
+        return None;
+    }
+    let post_cfg = CombinatorialConfig {
+        max_subsets: 64,
+        min_gdop_det: min_sin,
+        seed: params.seed ^ track_idx as u64,
+        ..CombinatorialConfig::default()
+    };
+    let post = triangulate_rays_posterior(&scratch.bearing_obs, post_cfg)?;
+    let pw = post.map_estimate;
+    if !pw.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let inlier_poses: Vec<CameraPose> = (0..scratch.c_poses.len())
+        .filter_map(|k| {
+            let pc = scratch.c_poses[k].transform_point(pw);
+            (pc.z > 1e-3
+                && cam.project(pc).is_some_and(|q| {
+                    (q.x - scratch.uvs[k][0]).hypot(q.y - scratch.uvs[k][1]) <= params.max_reproj_px
+                }))
+            .then_some(scratch.c_poses[k])
+        })
+        .collect();
+    (inlier_poses.len() >= 2 && has_min_parallax(&inlier_poses, pw, min_cos, &mut scratch.dirs))
+        .then_some(pw)
+}
+
 /// Triangulate uninitialized tracks (and robustly prune outlier observations in multi-view tracks)
 /// while preserving already-refined valid 3-D points.
 fn triangulate_and_update_tracks<C: CameraModel<f64>>(
@@ -338,19 +421,22 @@ fn triangulate_and_update_tracks<C: CameraModel<f64>>(
     tracks: &[Vec<(usize, [f64; 2])>],
     poses: &[Option<CameraPose>],
     points: &mut [Option<Vector3<f64>>],
-    max_reproj_px: f64,
-    min_parallax_deg: f64,
+    params: TriangulationParams,
 ) {
-    let min_cos = min_parallax_deg.to_radians().cos();
-    let mut c_poses = Vec::with_capacity(16);
-    let mut n_rays = Vec::with_capacity(16);
-    let mut uvs = Vec::with_capacity(16);
-    let mut dirs = Vec::with_capacity(16);
+    let max_reproj_px = params.max_reproj_px;
+    let min_cos = params.min_parallax_deg.to_radians().cos();
+    let mut s = TrackScratch {
+        c_poses: Vec::with_capacity(16),
+        n_rays: Vec::with_capacity(16),
+        uvs: Vec::with_capacity(16),
+        dirs: Vec::with_capacity(16),
+        bearing_obs: Vec::with_capacity(16),
+    };
 
     for (ti, track) in tracks.iter().enumerate() {
         // Keep existing BA-refined point if it still projects cleanly in >= 2 registered views.
         if let Some(existing) = points[ti] {
-            c_poses.clear();
+            s.c_poses.clear();
             for &(vi, uv) in track {
                 if let Some(p) = poses.get(vi).copied().flatten() {
                     let pc = p.transform_point(existing);
@@ -359,38 +445,39 @@ fn triangulate_and_update_tracks<C: CameraModel<f64>>(
                             .project(pc)
                             .is_some_and(|q| (q.x - uv[0]).hypot(q.y - uv[1]) <= max_reproj_px)
                     {
-                        c_poses.push(p);
+                        s.c_poses.push(p);
                     }
                 }
             }
-            if c_poses.len() >= 2 && has_min_parallax(&c_poses, existing, min_cos, &mut dirs) {
+            if s.c_poses.len() >= 2 && has_min_parallax(&s.c_poses, existing, min_cos, &mut s.dirs)
+            {
                 continue;
             }
             points[ti] = None;
         }
 
-        c_poses.clear();
-        n_rays.clear();
-        uvs.clear();
+        s.c_poses.clear();
+        s.n_rays.clear();
+        s.uvs.clear();
         for &(vi, uv) in track {
             if let Some(p) = poses.get(vi).copied().flatten()
                 && let Some(r) = cam.unproject(Point2::new(uv[0], uv[1]))
                 && r.z > 1e-6
             {
-                c_poses.push(p);
-                n_rays.push(Vector2::new(r.x / r.z, r.y / r.z));
-                uvs.push(uv);
+                s.c_poses.push(p);
+                s.n_rays.push(Vector2::new(r.x / r.z, r.y / r.z));
+                s.uvs.push(uv);
             }
         }
-        if c_poses.len() < 2 {
+        if s.c_poses.len() < 2 {
             continue;
         }
         // Try full-track triangulation; if a single bad view spoils a >=3-view track, drop the
         // worst outlier observation and re-triangulate the inlier subset.
-        let mut active: Vec<usize> = (0..c_poses.len()).collect();
+        let mut active: Vec<usize> = (0..s.c_poses.len()).collect();
         for _attempt in 0..2 {
-            let sub_p: Vec<CameraPose> = active.iter().map(|&k| c_poses[k]).collect();
-            let sub_r: Vec<Vector2<f64>> = active.iter().map(|&k| n_rays[k]).collect();
+            let sub_p: Vec<CameraPose> = active.iter().map(|&k| s.c_poses[k]).collect();
+            let sub_r: Vec<Vector2<f64>> = active.iter().map(|&k| s.n_rays[k]).collect();
             let Some(pw) = triangulate_multiview(&sub_p, &sub_r) else {
                 break;
             };
@@ -400,18 +487,18 @@ fn triangulate_and_update_tracks<C: CameraModel<f64>>(
             let mut inliers = Vec::with_capacity(active.len());
             let mut inlier_poses = Vec::with_capacity(active.len());
             for &k in &active {
-                let pc = c_poses[k].transform_point(pw);
+                let pc = s.c_poses[k].transform_point(pw);
                 if pc.z > 1e-3
-                    && cam
-                        .project(pc)
-                        .is_some_and(|q| (q.x - uvs[k][0]).hypot(q.y - uvs[k][1]) <= max_reproj_px)
+                    && cam.project(pc).is_some_and(|q| {
+                        (q.x - s.uvs[k][0]).hypot(q.y - s.uvs[k][1]) <= max_reproj_px
+                    })
                 {
                     inliers.push(k);
-                    inlier_poses.push(c_poses[k]);
+                    inlier_poses.push(s.c_poses[k]);
                 }
             }
             if inliers.len() == active.len()
-                && has_min_parallax(&inlier_poses, pw, min_cos, &mut dirs)
+                && has_min_parallax(&inlier_poses, pw, min_cos, &mut s.dirs)
             {
                 points[ti] = Some(pw);
                 break;
@@ -421,6 +508,11 @@ fn triangulate_and_update_tracks<C: CameraModel<f64>>(
             } else {
                 break;
             }
+        }
+
+        // Combinatorial BearingRayPairs posterior fallback for >= 3-view tracks spoiled by outliers.
+        if points[ti].is_none() && params.use_posterior_fallback && s.c_poses.len() >= 3 {
+            points[ti] = rescue_track_posterior(cam, params, ti, &mut s);
         }
     }
 }
@@ -478,11 +570,13 @@ fn run_scene_ba<C: CameraModel<f64>, S: SchurSolver + Copy>(
     fixed_views: &[bool],
     solver: S,
     cfg: &IncrementalSfmConfig,
+    focal_prior_px: f64,
 ) -> Option<f64> {
+    let num_views = scene.poses.len();
     let mut cam_map = Vec::new();
     let mut dense_poses = Vec::new();
     let mut dense_fixed = Vec::new();
-    let mut remap = vec![usize::MAX; scene.poses.len()];
+    let mut remap = vec![usize::MAX; num_views];
     for (i, slot) in scene.poses.iter().enumerate() {
         if let Some(p) = slot {
             remap[i] = dense_poses.len();
@@ -520,7 +614,9 @@ fn run_scene_ba<C: CameraModel<f64>, S: SchurSolver + Copy>(
         solver,
         cfg.max_ba_iters,
     );
-    let rep = if cfg.optimize_intrinsics {
+    let allow_intrinsics =
+        cfg.optimize_intrinsics && dense_poses.len() >= cfg.min_views_for_intrinsics.min(num_views);
+    let rep = if allow_intrinsics {
         let mut mask = [true; 9];
         // Pin exact principal point `(cx, cy)` indices defined by the camera model SSOT.
         if !cfg.optimize_principal_point {
@@ -532,13 +628,21 @@ fn run_scene_ba<C: CameraModel<f64>, S: SchurSolver + Copy>(
                 mask[cy_idx] = false;
             }
         }
-        ba.optimize_shared_intrinsics_masked(
+        let prior = IntrinsicPrior {
+            focal_prior: (focal_prior_px.is_finite() && focal_prior_px > 0.0)
+                .then_some(focal_prior_px),
+            focal_sigma_rel: cfg.focal_prior_sigma_rel,
+            focal_bounds_rel: cfg.focal_bounds_rel,
+            ..IntrinsicPrior::default()
+        };
+        ba.optimize_shared_intrinsics_with_prior(
             cam,
             &mut dense_poses,
             &mut scene.points,
             &dense_obs,
             &dense_fixed,
             &mask[..C::NUM_PARAMS],
+            prior,
         )
         .ok()?
     } else {
@@ -712,13 +816,47 @@ pub fn run_incremental_sfm<C: CameraModel<f64>, S: SchurSolver + Copy>(
         }
     }
 
+    let (init_fx, init_fy) = init_cam.focal_lengths();
+    let init_focal_prior = 0.5 * (init_fx + init_fy);
     let tri_reproj = cfg.reproj_threshold_px * 1.5;
     let tri_min_angle = (cfg.min_parallax_deg * 0.4).clamp(0.5, 1.5);
+    let tri_params = TriangulationParams {
+        max_reproj_px: tri_reproj,
+        min_parallax_deg: tri_min_angle,
+        use_posterior_fallback: cfg.use_posterior_triangulation_fallback,
+        seed: cfg.seed,
+    };
     let mut points = vec![None; tracks.len()];
-    triangulate_and_update_tracks(&cam, tracks, &poses, &mut points, tri_reproj, tri_min_angle);
+    triangulate_and_update_tracks(&cam, tracks, &poses, &mut points, tri_params);
+    let mut last_rms = 0.0_f64;
+
+    // Clean seed poses & 3-D points with pose-only BA before first PnP resection.
+    {
+        let (mut seed_scene, tmap) =
+            pack_sparse_scene_filtered(&cam, &poses, &points, tracks, tri_reproj);
+        let seed_cfg = IncrementalSfmConfig {
+            optimize_intrinsics: false,
+            ..cfg
+        };
+        if let Some(rms) = run_scene_ba(
+            &mut cam,
+            &mut seed_scene,
+            &fixed_views,
+            solver,
+            &seed_cfg,
+            init_focal_prior,
+        ) {
+            poses = seed_scene.poses;
+            last_rms = rms;
+            for (pi, &ti) in tmap.iter().enumerate() {
+                points[ti] = Some(seed_scene.points[pi]);
+            }
+            triangulate_and_update_tracks(&cam, tracks, &poses, &mut points, tri_params);
+        }
+    }
+
     let mut failed = vec![false; num_views];
     let mut since_ba = 0usize;
-    let mut last_rms = 0.0_f64;
 
     // Allow retries of previously failed views after neighboring views register and triangulate
     // new 3-D points; bound total iterations to `num_views * 2` to prevent infinite loops.
@@ -756,32 +894,25 @@ pub fn run_incremental_sfm<C: CameraModel<f64>, S: SchurSolver + Copy>(
             poses[vi] = Some(pose);
             // A newly registered view unlocks fresh 3-D structure; allow retrying earlier failures.
             failed.fill(false);
-            triangulate_and_update_tracks(
-                &cam,
-                tracks,
-                &poses,
-                &mut points,
-                tri_reproj,
-                tri_min_angle,
-            );
+            triangulate_and_update_tracks(&cam, tracks, &poses, &mut points, tri_params);
             since_ba += 1;
             if cfg.ba_interval > 0 && since_ba >= cfg.ba_interval {
                 let (mut scene, tmap) =
                     pack_sparse_scene_filtered(&cam, &poses, &points, tracks, tri_reproj);
-                if let Some(rms) = run_scene_ba(&mut cam, &mut scene, &fixed_views, solver, &cfg) {
+                if let Some(rms) = run_scene_ba(
+                    &mut cam,
+                    &mut scene,
+                    &fixed_views,
+                    solver,
+                    &cfg,
+                    init_focal_prior,
+                ) {
                     poses = scene.poses;
                     last_rms = rms;
                     for (pi, &ti) in tmap.iter().enumerate() {
                         points[ti] = Some(scene.points[pi]);
                     }
-                    triangulate_and_update_tracks(
-                        &cam,
-                        tracks,
-                        &poses,
-                        &mut points,
-                        tri_reproj,
-                        tri_min_angle,
-                    );
+                    triangulate_and_update_tracks(&cam, tracks, &poses, &mut points, tri_params);
                 }
                 since_ba = 0;
             }
@@ -790,29 +921,93 @@ pub fn run_incremental_sfm<C: CameraModel<f64>, S: SchurSolver + Copy>(
         }
     }
 
+    // COLMAP-style second registration recovery pass: if unregistered views remain, run global BA
+    // + re-triangulation, then retry unregistered views once with a relaxed threshold (1.5x).
+    if poses.iter().any(Option::is_none) {
+        let (mut rec_scene, tmap) =
+            pack_sparse_scene_filtered(&cam, &poses, &points, tracks, tri_reproj);
+        if let Some(rms) = run_scene_ba(
+            &mut cam,
+            &mut rec_scene,
+            &fixed_views,
+            solver,
+            &cfg,
+            init_focal_prior,
+        ) {
+            poses = rec_scene.poses;
+            last_rms = rms;
+            for (pi, &ti) in tmap.iter().enumerate() {
+                points[ti] = Some(rec_scene.points[pi]);
+            }
+            triangulate_and_update_tracks(&cam, tracks, &poses, &mut points, tri_params);
+        }
+        let relaxed_reproj = cfg.reproj_threshold_px * 1.5;
+        let unreg: Vec<usize> = poses
+            .iter()
+            .enumerate()
+            .filter_map(|(vi, s)| s.is_none().then_some(vi))
+            .collect();
+        let mut w_pts = Vec::new();
+        let mut i_pts = Vec::new();
+        for vi in unreg {
+            w_pts.clear();
+            i_pts.clear();
+            for &(ti, uv) in &view_tracks[vi] {
+                if let Some(pw) = points[ti] {
+                    w_pts.push(pw);
+                    i_pts.push(Vector2::new(uv[0], uv[1]));
+                }
+            }
+            if w_pts.len() >= cfg.min_resect_inliers
+                && let Some((pose, inliers)) = register_view(
+                    &cam,
+                    &w_pts,
+                    &i_pts,
+                    relaxed_reproj,
+                    cfg.seed ^ (vi as u64) ^ 0x5EC0_0D00,
+                )
+                && inliers.len() >= cfg.min_resect_inliers
+            {
+                poses[vi] = Some(pose);
+                triangulate_and_update_tracks(&cam, tracks, &poses, &mut points, tri_params);
+            }
+        }
+    }
+
     // Final global bundle adjustment + strict outlier/parallax re-triangulation polish pass.
     let (mut final_scene, tmap) =
         pack_sparse_scene_filtered(&cam, &poses, &points, tracks, tri_reproj);
-    if let Some(rms) = run_scene_ba(&mut cam, &mut final_scene, &fixed_views, solver, &cfg) {
+    if let Some(rms) = run_scene_ba(
+        &mut cam,
+        &mut final_scene,
+        &fixed_views,
+        solver,
+        &cfg,
+        init_focal_prior,
+    ) {
         poses = final_scene.poses;
         for (pi, &ti) in tmap.iter().enumerate() {
             points[ti] = Some(final_scene.points[pi]);
         }
-        let strict_reproj = cfg.reproj_threshold_px;
-        let strict_min_angle = cfg.min_parallax_deg;
-        triangulate_and_update_tracks(
-            &cam,
-            tracks,
-            &poses,
-            &mut points,
-            strict_reproj,
-            strict_min_angle,
-        );
+        let strict_params = TriangulationParams {
+            max_reproj_px: cfg.reproj_threshold_px,
+            min_parallax_deg: cfg.min_parallax_deg,
+            use_posterior_fallback: cfg.use_posterior_triangulation_fallback,
+            seed: cfg.seed,
+        };
+        triangulate_and_update_tracks(&cam, tracks, &poses, &mut points, strict_params);
         let (repacked, _) =
-            pack_sparse_scene_filtered(&cam, &poses, &points, tracks, strict_reproj);
+            pack_sparse_scene_filtered(&cam, &poses, &points, tracks, cfg.reproj_threshold_px);
         final_scene = repacked;
-        last_rms =
-            run_scene_ba(&mut cam, &mut final_scene, &fixed_views, solver, &cfg).unwrap_or(rms);
+        last_rms = run_scene_ba(
+            &mut cam,
+            &mut final_scene,
+            &fixed_views,
+            solver,
+            &cfg,
+            init_focal_prior,
+        )
+        .unwrap_or(rms);
     }
 
     let registered_views = final_scene.poses.iter().flatten().count();
@@ -1105,5 +1300,72 @@ mod tests {
             "expected distant low-parallax sky point to be pruned while preserving all {fg_count} foreground points, got {}",
             rep.num_points
         );
+    }
+
+    #[test]
+    fn bearing_ray_pairs_fallback_rescues_4view_track_with_gross_outlier() {
+        let cam = Pinhole::try_new(900.0, 900.0, 320.0, 240.0).unwrap();
+        let poses = [
+            Some(CameraPose::identity()),
+            Some(CameraPose::new(
+                so3_exp(Vector3::new(0.02, -0.22, 0.01)),
+                Vector3::new(1.1, -0.05, 0.15),
+            )),
+            Some(CameraPose::new(
+                so3_exp(Vector3::new(-0.02, 0.22, -0.01)),
+                Vector3::new(-1.1, 0.05, 0.12),
+            )),
+            Some(CameraPose::new(
+                so3_exp(Vector3::new(0.14, 0.03, 0.02)),
+                Vector3::new(0.05, -0.8, 0.22),
+            )),
+        ];
+        let gt = Vector3::new(0.25, -0.15, 4.2);
+        let track: Vec<(usize, [f64; 2])> = poses
+            .iter()
+            .enumerate()
+            .map(|(vi, p)| {
+                let uv = cam.project(p.unwrap().transform_point(gt)).unwrap();
+                let u = if vi == 3 { uv.x + 50.0 } else { uv.x };
+                (vi, [u, uv.y])
+            })
+            .collect();
+        let tracks = [track];
+
+        let mut pts_no_fb = vec![None];
+        triangulate_and_update_tracks(
+            &cam,
+            &tracks,
+            &poses,
+            &mut pts_no_fb,
+            TriangulationParams {
+                max_reproj_px: 3.0,
+                min_parallax_deg: 2.0,
+                use_posterior_fallback: false,
+                seed: 42,
+            },
+        );
+        assert!(
+            pts_no_fb[0].is_none(),
+            "expected plain DLT to fail on +50 px gross outlier, got {:?}",
+            pts_no_fb[0]
+        );
+
+        let mut pts_fb = vec![None];
+        triangulate_and_update_tracks(
+            &cam,
+            &tracks,
+            &poses,
+            &mut pts_fb,
+            TriangulationParams {
+                max_reproj_px: 3.0,
+                min_parallax_deg: 2.0,
+                use_posterior_fallback: true,
+                seed: 42,
+            },
+        );
+        let rescued = pts_fb[0].expect("BearingRayPairs fallback should rescue 4-view track");
+        let err = (rescued - gt).norm();
+        assert!(err < 1e-3, "rescued point error too high: {err}");
     }
 }
